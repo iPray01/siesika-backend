@@ -1,0 +1,73 @@
+# SieSika V1.1 — Sprint 01
+## Foundation, Authentication & Password Recovery
+
+### Objective
+Establish the application foundation, PostgreSQL data model, authentication, RBAC, user profiles, account flags, and password recovery using Arkesel OTP.
+
+### Stack
+- React.js SPA + Tailwind CSS
+- Node.js / Express on Vercel Serverless Functions
+- Neon Serverless PostgreSQL
+- JWT authentication
+- Bcrypt password hashing
+- Arkesel v2 SMS API for 6-character alphanumeric OTP
+- API prefix: `/api/v1/*`
+
+### Database Deliverables
+Create and migrate:
+- `users`
+  - `id`
+  - name
+  - phone
+  - password_hash
+  - MoMo network details
+  - `sys_role`
+  - `is_suspended`
+  - `is_approved` (defaults `FALSE`; gates transacting, not login — see Admin Approval Gate below)
+- `vaults`
+- `vault_members`
+- `transactions`
+
+### API
+| Method | Endpoint | Purpose | Auth |
+|---|---|---|---|
+| POST | `/api/v1/auth/register` | Register user and initialize ledger entry | Public |
+| POST | `/api/v1/auth/login` | Validate credentials and return JWT | Public |
+| POST | `/api/v1/auth/forgot-password` | Generate 6-character OTP and trigger Arkesel SMS | Public |
+| POST | `/api/v1/auth/reset-password` | Validate OTP and hash new password | Public |
+| GET | `/api/v1/users/me` | Fetch authenticated profile, status and active vault links | Authenticated |
+| PUT | `/api/v1/users/me` | Update profile/default payout MoMo wallet | Authenticated |
+| POST | `/api/v1/auth/logout` | Acknowledge stateless token destruction | Authenticated |
+| GET | `/api/v1/admin/users/pending` | List users awaiting approval | Super Admin |
+| PATCH | `/api/v1/admin/users/:id/approve` | Approve a user so they can transact | Super Admin |
+
+> **Scope exception:** the two admin endpoints above are pulled forward from `SPRINT_05_ADMIN_OPERATIONS.md` because the `is_approved` gate is meaningless without a way to lift it. They are intentionally minimal (approve + list-pending only) — platform metrics, user search, suspension, and reconciliation stay in Sprint 05.
+
+### Security Requirements
+- Hash passwords with bcrypt.
+- Sign and validate JWT bearer tokens.
+- Enforce RBAC using `sys_role`.
+- Suspended accounts must be blocked from financial actions.
+- Newly registered accounts default to `is_approved = FALSE` and must be blocked from transacting (not from login/profile access) until a Super Admin approves them.
+- OTP must be time-limited and protected against brute-force attempts.
+- Never store plaintext passwords or OTPs.
+
+### Admin Approval Gate
+- Registration always creates the account with `is_approved = FALSE`.
+- Login and profile routes (`/auth/login`, `/users/me`) remain available to unapproved users so they can see their pending status.
+- A `requireApproved` middleware (`middleware/auth.js`) is available for any route that performs a financial/transacting action — Sprint 02+ endpoints must apply it.
+- A Super Admin lifts the gate via `PATCH /api/v1/admin/users/:id/approve`.
+
+### Acceptance Criteria
+- User can register and log in.
+- Authenticated routes reject missing/invalid JWTs.
+- User can update profile details.
+- Forgot-password sends an Arkesel OTP.
+- Valid OTP permits password reset.
+- Suspended status is available to authorization middleware.
+- Logout clears the client-side token/session state.
+- A newly registered user has `is_approved = FALSE` and is rejected by the `requireApproved` gate.
+- A Super Admin can list pending users and approve one, flipping `is_approved` to `TRUE`.
+
+### Out of Scope
+Financial deposits, withdrawals, syndicate management, payouts, credit scoring, and full admin operations (platform metrics, user search, suspension, reconciliation — see Sprint 05).

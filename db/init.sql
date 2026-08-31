@@ -1,0 +1,69 @@
+-- Extensions
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Custom Types
+CREATE TYPE platform_role AS ENUM ('user', 'super_admin', 'support_staff');
+CREATE TYPE vault_type AS ENUM ('personal', 'group');
+CREATE TYPE member_role AS ENUM ('owner', 'admin', 'member');
+CREATE TYPE member_status AS ENUM ('pending', 'active', 'rejected', 'locked');
+CREATE TYPE tx_type AS ENUM ('momo_deposit', 'momo_withdrawal', 'internal_transfer', 'final_payout');
+CREATE TYPE tx_status AS ENUM ('pending', 'success', 'failed');
+
+-- 1. Users Table (Updated with OTP columns)
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    full_name VARCHAR(100) NOT NULL,
+    phone_number VARCHAR(15) UNIQUE NOT NULL,
+    momo_network VARCHAR(20) NOT NULL, -- MTN, VODAFONE, AIRTELTIGO
+    password_hash VARCHAR(255) NOT NULL,
+    sys_role platform_role NOT NULL DEFAULT 'user',
+    is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
+    is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    reset_otp VARCHAR(6),
+    reset_otp_expires TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. Vaults Table (Personal & Group)
+CREATE TABLE vaults (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    title VARCHAR(120) NOT NULL,
+    v_type vault_type NOT NULL,
+    maturity_date DATE,
+    created_by UUID REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. Vault Members Table
+CREATE TABLE vault_members (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    vault_id UUID REFERENCES vaults(id) ON DELETE CASCADE,
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    target_amount NUMERIC(12, 2) DEFAULT 0.00,
+    contributed_amount NUMERIC(12, 2) DEFAULT 0.00,
+    member_role member_role NOT NULL DEFAULT 'member',
+    status member_status NOT NULL DEFAULT 'pending',
+    joined_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(vault_id, user_id)
+);
+
+-- 4. Double-Entry Transactions Table
+CREATE TABLE transactions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES users(id) ON DELETE RESTRICT,
+    source_vault_id UUID REFERENCES vaults(id) ON DELETE SET NULL,
+    destination_vault_id UUID REFERENCES vaults(id) ON DELETE SET NULL,
+    amount NUMERIC(12, 2) NOT NULL,
+    gateway_fee NUMERIC(12, 2) DEFAULT 0.00,
+    tx_type tx_type NOT NULL,
+    status tx_status NOT NULL DEFAULT 'pending',
+    gateway_reference VARCHAR(100) UNIQUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Indexes for Fast Ledger Lookups
+CREATE INDEX idx_vault_members_user ON vault_members(user_id);
+CREATE INDEX idx_vault_members_vault ON vault_members(vault_id);
+CREATE INDEX idx_transactions_user ON transactions(user_id);
+CREATE INDEX idx_transactions_ref ON transactions(gateway_reference);

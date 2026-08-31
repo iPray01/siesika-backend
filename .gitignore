@@ -1,0 +1,22 @@
+# Dependency Directories
+node_modules/
+
+# Environment Variables & Secrets (CRITICAL)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Vercel Serverless Build Output
+.vercel
+
+# Debug & Log Files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS Metadata
+.DS_Store
+Thumbs.db
+
