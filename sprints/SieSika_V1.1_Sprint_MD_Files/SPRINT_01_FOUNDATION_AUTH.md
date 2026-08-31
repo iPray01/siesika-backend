@@ -71,3 +71,10 @@ Create and migrate:
 
 ### Out of Scope
 Financial deposits, withdrawals, syndicate management, payouts, credit scoring, and full admin operations (platform metrics, user search, suspension, reconciliation — see Sprint 05).
+
+### API Reference Page (`GET /api/v1`)
+- Server-rendered, data-driven doc page (`api/index.js`) listing only endpoints actually implemented — sections defined in a `sections` array, so adding an endpoint is a one-line data change, not markup surgery.
+- Strict brand palette only (navy `#0F172A`, gold `#F59E0B`, green `#10B981`), IBM Plex Sans/Mono. No decorative icons, gradients, or animated badges.
+- Each endpoint card has a **cURL** tab (copyable, real host), a **Try it** tab (editable body/path + Send button that calls the real API), and a **Response** tab. A shared **Sandbox Bearer Token** field (persisted in `localStorage`) auto-fills from a successful login/register response so authenticated endpoints can be tried without manual copy-paste.
+- Requests from the sandbox hit this server for real — not a mock. A visible notice on the page says so.
+- **Known-bug note:** the sandbox's inline `<script>` build must never contain a raw `\n` (or a literal backtick / `${`) typed directly in the source — it lives inside a Node.js template literal, so `\n` is consumed as a real newline at render time instead of reaching the browser as an escape sequence, which breaks the *entire* client script with a silent `SyntaxError` (symptom: every tab looks inert/unclickable, not just one). Escape it as `\\n` in the source when the client-side script needs a literal `\n`.

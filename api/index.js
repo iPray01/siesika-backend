@@ -23,13 +23,191 @@ app.get('/api/v1', (req, res) => {
     });
   }
 
+  const origin = `${req.protocol}://${req.get('host')}`;
+
+  const methodBadge = {
+    GET: 'bg-brand-primary text-white',
+    POST: 'bg-brand-success text-white',
+    PUT: 'bg-brand-accent text-brand-primary',
+    PATCH: 'bg-brand-accent text-brand-primary',
+  };
+
+  const methodAccent = {
+    GET: 'border-brand-primary',
+    POST: 'border-brand-success',
+    PUT: 'border-brand-accent',
+    PATCH: 'border-brand-accent',
+  };
+
+  const authStyle = {
+    Public: 'text-slate-500',
+    'Bearer Token': 'text-brand-primary',
+    'Super Admin': 'text-brand-accent',
+  };
+
+  const buildCurl = (ep) => {
+    const lines = [`curl -X ${ep.method} '${origin}/api/v1${ep.path}'`];
+    if (ep.auth !== 'Public') {
+      lines.push(`  -H 'Authorization: Bearer <token>'`);
+    }
+    if (ep.body) {
+      lines.push(`  -H 'Content-Type: application/json'`);
+      lines.push(`  -d '${JSON.stringify(ep.body)}'`);
+    }
+    return lines.join(' \\\n');
+  };
+
+  const sections = [
+    {
+      title: 'Authentication',
+      note: 'Public endpoints for account creation, session issuance, and password recovery.',
+      endpoints: [
+        {
+          method: 'POST',
+          path: '/auth/register',
+          auth: 'Public',
+          description: 'Register a new user. Account is created with is_approved = false until a Super Admin approves it.',
+          body: { full_name: 'Ama Owusu', phone_number: '0551234567', momo_network: 'MTN', password: 'SecurePass123' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/login',
+          auth: 'Public',
+          description: 'Validate credentials and return a JWT bearer token.',
+          body: { phone_number: '0551234567', password: 'SecurePass123' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/forgot-password',
+          auth: 'Public',
+          description: 'Generate a 6-character OTP and deliver it by SMS (or log it to console in SMS_SANDBOX_MODE).',
+          body: { phone_number: '0551234567' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/reset-password',
+          auth: 'Public',
+          description: 'Validate the OTP and set a new password.',
+          body: { phone_number: '0551234567', otp: '7F3D9A', new_password: 'NewSecurePass456' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/logout',
+          auth: 'Bearer Token',
+          description: 'Stateless logout acknowledgement. The client is responsible for discarding the token.',
+          body: null,
+        },
+      ],
+    },
+    {
+      title: 'User Profile',
+      note: 'Authenticated access to the caller’s own account.',
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/users/me',
+          auth: 'Bearer Token',
+          description: 'Fetch the authenticated user’s profile.',
+          body: null,
+        },
+        {
+          method: 'PUT',
+          path: '/users/me',
+          auth: 'Bearer Token',
+          description: 'Update the authenticated user’s profile. All fields optional — provide at least one.',
+          body: { full_name: 'Ama Owusu', momo_network: 'VODAFONE', phone_number: '0551234567' },
+        },
+      ],
+    },
+    {
+      title: 'Admin',
+      note: 'Super Admin only. Minimal approval gate shipped in Sprint 01 — full admin operations land in Sprint 05.',
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/admin/users/pending',
+          auth: 'Super Admin',
+          description: 'List users awaiting approval before they can transact.',
+          body: null,
+        },
+        {
+          method: 'PATCH',
+          path: '/admin/users/:id/approve',
+          auth: 'Super Admin',
+          description: 'Approve a registered user, setting is_approved = true.',
+          body: null,
+          note: 'No request body — the user id is passed as a path parameter.',
+        },
+      ],
+    },
+  ];
+
+  const renderEndpoint = (ep) => {
+    const hasBody = !!ep.body;
+    const hasPathParam = ep.path.includes(':');
+
+    return `
+        <article class="mt-5 bg-white border border-slate-200 border-l-4 ${methodAccent[ep.method]} rounded-sm overflow-hidden">
+          <div class="p-5">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span class="inline-block text-[11px] font-bold uppercase tracking-wider rounded-sm px-2.5 py-1 ${methodBadge[ep.method]}">${ep.method}</span>
+              <span class="font-mono text-sm font-semibold text-brand-primary">${ep.path}</span>
+              <span class="ml-auto text-[11px] font-semibold uppercase tracking-wider ${authStyle[ep.auth]}">${ep.auth}</span>
+            </div>
+            <p class="mt-2 text-sm text-slate-600 max-w-3xl">${ep.description}</p>
+            ${ep.note ? `<p class="mt-1 text-xs text-slate-400 font-mono">${ep.note}</p>` : ''}
+          </div>
+
+          <div class="border-t border-slate-200 bg-slate-50" data-endpoint data-method="${ep.method}" data-auth="${ep.auth}" data-path="${ep.path}">
+            <div class="flex text-[11px] font-bold uppercase tracking-wider border-b border-slate-200">
+              <button type="button" data-tab="curl" class="px-4 py-2 text-brand-primary border-b-2 border-brand-primary -mb-px">cURL</button>
+              <button type="button" data-tab="try" class="px-4 py-2 text-slate-400 border-b-2 border-transparent -mb-px">Try it</button>
+              <button type="button" data-tab="response" class="px-4 py-2 text-slate-400 border-b-2 border-transparent -mb-px">Response</button>
+            </div>
+
+            <div data-panel="curl" class="p-4">
+              <pre class="bg-brand-primary text-slate-100 rounded-sm p-4 text-xs leading-relaxed overflow-x-auto"><code>${buildCurl(ep)}</code></pre>
+            </div>
+
+            <div data-panel="try" class="p-4 hidden space-y-3">
+              ${hasPathParam ? `
+              <div>
+                <label class="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Path</label>
+                <input type="text" data-role="path" value="${ep.path}" class="w-full bg-white border border-slate-300 rounded-sm px-2 py-1.5 text-xs font-mono text-brand-primary" />
+                <p class="mt-1 text-[10px] text-slate-400">Replace the :id segment with a real user id.</p>
+              </div>` : ''}
+              ${hasBody ? `
+              <div>
+                <label class="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Request Body</label>
+                <textarea data-role="body" rows="6" class="w-full bg-white border border-slate-300 rounded-sm px-2 py-1.5 text-xs font-mono text-brand-primary">${JSON.stringify(ep.body, null, 2)}</textarea>
+              </div>` : ''}
+              ${ep.auth !== 'Public' ? `<p class="text-[11px] text-slate-400">Uses the Sandbox Bearer Token set above.</p>` : ''}
+              <button type="button" data-role="send" class="text-[11px] font-bold uppercase tracking-wider bg-brand-primary text-white px-4 py-2 rounded-sm hover:bg-brand-primary/90 transition-colors">Send Request</button>
+            </div>
+
+            <div data-panel="response" class="p-4 hidden">
+              <pre data-role="response-output" class="bg-brand-primary text-slate-400 rounded-sm p-4 text-xs leading-relaxed overflow-x-auto" style="min-height:4rem;">Run a request from the Try it tab to see the response here.</pre>
+            </div>
+          </div>
+        </article>`;
+  };
+
+  const renderSection = (section) => `
+      <section class="mb-14">
+        <div class="mb-4 pb-3 border-b-2 border-brand-primary">
+          <h2 class="text-lg font-bold text-brand-primary tracking-tight">${section.title}</h2>
+          <p class="text-sm text-slate-500 mt-1">${section.note}</p>
+        </div>
+        ${section.endpoints.map(renderEndpoint).join('')}
+      </section>`;
+
   const htmlResponse = `
   <!DOCTYPE html>
   <html lang="en">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SieSika Core API Engine</title>
+    <title>SieSika API Reference</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
@@ -48,155 +226,181 @@ app.get('/api/v1', (req, res) => {
       }
     </script>
     <style>
-      @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
-      body { font-family: 'Plus Jakarta Sans', sans-serif; }
-      code, pre { font-family: 'JetBrains Mono', monospace; }
+      @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+      body { font-family: 'IBM Plex Sans', sans-serif; }
+      code, pre { font-family: 'IBM Plex Mono', monospace; }
     </style>
   </head>
   <body class="bg-brand-surface text-brand-primary antialiased min-h-screen flex flex-col">
     <!-- Header -->
-    <header class="bg-brand-primary text-white border-b border-brand-primary/90 shadow-sm">
-      <div class="max-w-7xl mx-auto px-6 py-5 flex justify-between items-center">
-        <div class="flex items-center space-x-4">
-          <!-- Logo Icon: Digital Safe Box -->
-          <div class="w-10 h-10 bg-brand-primary border border-brand-accent/30 rounded-lg flex items-center justify-center shadow-inner">
-            <svg class="w-5 h-5 text-brand-accent" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <rect x="3" y="4" width="18" height="16" rx="2" stroke-width="2"/>
-              <path stroke-width="2" d="M12 10v4m0 0a2 2 0 100-4 2 2 0 000 4z"/>
-            </svg>
-          </div>
-          <div>
-            <span class="text-xl font-bold tracking-tight">SieSika API</span>
-            <span class="text-xs block text-brand-surface/70 font-medium tracking-wide">by ArakNet Core</span>
-          </div>
+    <header class="bg-brand-primary text-white border-b-2 border-brand-accent">
+      <div class="max-w-5xl mx-auto px-6 py-4 flex justify-between items-baseline">
+        <div class="flex items-baseline gap-3">
+          <span class="text-base font-semibold tracking-tight">SieSika</span>
+          <span class="text-xs text-white/50 font-mono">by ArakNet Core</span>
         </div>
-        <div class="flex items-center space-x-4">
-          <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">
-            <span class="w-2 h-2 rounded-full bg-brand-success mr-2 animate-pulse"></span>
-            Operational
-          </span>
-          <span class="text-xs text-brand-surface/50 font-mono hidden sm:inline border-l border-brand-surface/20 pl-4">v1.0.0</span>
+        <div class="flex items-baseline gap-4 text-xs font-mono text-white/60">
+          <span class="capitalize">${process.env.NODE_ENV || 'development'}</span>
+          <span>v1.0.0</span>
         </div>
       </div>
     </header>
 
-    <!-- Main Content Container -->
-    <main class="max-w-7xl mx-auto px-6 py-10 flex-1 w-full space-y-8">
-      <!-- Status Cards Grid -->
-      <section class="grid grid-cols-1 md:grid-cols-4 gap-5">
-        <div class="bg-white p-6 rounded-xl border border-slate-200 hover:border-brand-accent/50 transition-colors shadow-sm">
-          <div class="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Environment</div>
-          <div class="text-lg font-bold capitalize text-brand-primary">${process.env.NODE_ENV || 'Development'}</div>
-          <div class="text-xs text-slate-500 mt-2 font-medium">Vercel Serverless Runtime</div>
+    <!-- Title Block -->
+    <div class="border-b border-slate-200 bg-white">
+      <div class="max-w-5xl mx-auto px-6 py-10">
+        <h1 class="text-3xl font-bold tracking-tight text-brand-primary">API Reference</h1>
+        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprint 01 — Foundation, Authentication &amp; Password Recovery. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
+        <div class="mt-5 flex flex-wrap gap-x-8 gap-y-2 text-xs font-mono text-slate-500 border-t border-slate-100 pt-4">
+          <span><span class="text-slate-400">Base URL</span> &nbsp; /api/v1</span>
+          <span><span class="text-slate-400">Database</span> &nbsp; Neon PostgreSQL</span>
+          <span><span class="text-slate-400">Auth</span> &nbsp; JWT Bearer + bcrypt</span>
+          <span><span class="text-slate-400">SMS Gateway</span> &nbsp; Arkesel v2 (sandbox by default)</span>
         </div>
 
-        <div class="bg-white p-6 rounded-xl border border-slate-200 hover:border-brand-accent/50 transition-colors shadow-sm">
-          <div class="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Database Ledger</div>
-          <div class="text-lg font-bold text-brand-primary">Neon PostgreSQL</div>
-          <div class="text-xs text-slate-500 mt-2 font-medium">Stateless Pool Active</div>
-        </div>
-
-        <div class="bg-white p-6 rounded-xl border border-slate-200 hover:border-brand-accent/50 transition-colors shadow-sm">
-          <div class="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Payment Rail</div>
-          <div class="text-lg font-bold text-brand-primary">Paystack MoMo</div>
-          <div class="text-xs text-slate-500 mt-2 font-medium">Escrow Settlement Linked</div>
-        </div>
-
-        <div class="bg-white p-6 rounded-xl border border-slate-200 hover:border-brand-accent/50 transition-colors shadow-sm">
-          <div class="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">Automated Tasks</div>
-          <div class="text-lg font-bold text-brand-primary">00:00 GMT</div>
-          <div class="text-xs text-slate-500 mt-2 font-medium">Vercel Cron Processor</div>
-        </div>
-      </section>
-
-      <!-- API Specifications Table -->
-      <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div class="px-6 py-5 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
-          <div>
-            <h2 class="text-sm font-bold text-brand-primary uppercase tracking-wide">Core Endpoint Registry</h2>
-            <p class="text-xs text-slate-500 mt-1">RESTful services exposed under the /api/v1 namespace</p>
+        <div class="mt-6 border border-slate-200 rounded-sm bg-slate-50 p-4 flex flex-wrap items-end gap-3">
+          <div class="flex-1 min-w-[240px]">
+            <label for="sandbox-token" class="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Sandbox Bearer Token</label>
+            <input id="sandbox-token" type="text" placeholder="Paste a token, or run /auth/login below to capture one automatically" class="w-full bg-white border border-slate-300 rounded-sm px-3 py-2 text-xs font-mono text-brand-primary" />
           </div>
-          <span class="text-xs font-mono text-slate-500 bg-slate-200/50 px-3 py-1.5 rounded-md font-semibold">Base: /api/v1</span>
+          <button id="sandbox-clear-token" type="button" class="text-[11px] font-bold uppercase tracking-wider text-slate-500 border border-slate-300 px-4 py-2 rounded-sm hover:bg-slate-100 transition-colors">Clear</button>
         </div>
+        <p class="mt-2 text-[11px] text-slate-400">Requests sent from the Try it tabs below hit this server for real — registrations and approvals are not simulated.</p>
+      </div>
+    </div>
 
-        <div class="overflow-x-auto">
-          <table class="w-full text-left border-collapse text-sm">
-            <thead>
-              <tr class="border-b border-slate-200 bg-white text-brand-primary font-bold text-xs uppercase tracking-wider">
-                <th class="py-4 px-6">Method</th>
-                <th class="py-4 px-6">Route Path</th>
-                <th class="py-4 px-6">Access Level</th>
-                <th class="py-4 px-6">Description</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100 font-mono text-xs">
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">POST</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/auth/register</td>
-                <td class="py-4 px-6"><span class="font-sans text-slate-500 font-medium">Public</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Register new user and initialize ledger entry</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">POST</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/auth/login</td>
-                <td class="py-4 px-6"><span class="font-sans text-slate-500 font-medium">Public</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Validate credentials and return JWT bearer token</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">POST</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/auth/forgot-password</td>
-                <td class="py-4 px-6"><span class="font-sans text-slate-500 font-medium">Public</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Send a password reset OTP via SMS</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">POST</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/auth/reset-password</td>
-                <td class="py-4 px-6"><span class="font-sans text-slate-500 font-medium">Public</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Validate OTP and set a new password</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-brand-success/10 text-brand-success border border-brand-success/20">POST</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/auth/logout</td>
-                <td class="py-4 px-6"><span class="font-sans text-brand-primary font-semibold">Bearer Token</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Acknowledge logout (client discards the token)</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-blue-100 text-blue-700 border border-blue-200">GET</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/users/me</td>
-                <td class="py-4 px-6"><span class="font-sans text-brand-primary font-semibold">Bearer Token</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Fetch authenticated profile and active vault associations</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-amber-100 text-amber-700 border border-amber-200">PUT</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/users/me</td>
-                <td class="py-4 px-6"><span class="font-sans text-brand-primary font-semibold">Bearer Token</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Update authenticated user's profile fields</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-blue-100 text-blue-700 border border-blue-200">GET</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/admin/users/pending</td>
-                <td class="py-4 px-6"><span class="font-sans text-brand-accent font-bold bg-brand-accent/10 px-2.5 py-1 rounded border border-brand-accent/20">Super Admin</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">List users awaiting approval before they can transact</td>
-              </tr>
-              <tr class="hover:bg-brand-surface/60 transition-colors">
-                <td class="py-4 px-6"><span class="px-2.5 py-1 rounded text-[10px] font-bold bg-amber-100 text-amber-700 border border-amber-200">PATCH</span></td>
-                <td class="py-4 px-6 font-semibold text-brand-primary">/admin/users/:id/approve</td>
-                <td class="py-4 px-6"><span class="font-sans text-brand-accent font-bold bg-brand-accent/10 px-2.5 py-1 rounded border border-brand-accent/20">Super Admin</span></td>
-                <td class="py-4 px-6 font-sans text-slate-600">Approve a registered user to unlock transacting</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+    <!-- Endpoint Reference -->
+    <main class="max-w-5xl mx-auto px-6 py-10 flex-1 w-full">
+      ${sections.map(renderSection).join('')}
     </main>
 
     <!-- Footer -->
-    <footer class="bg-white border-t border-slate-200 py-6 mt-auto">
-      <div class="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-400 font-medium">
-        <div>SieSika by ArakNet Core &copy; ${new Date().getFullYear()}. All rights reserved.</div>
-        <div class="mt-2 sm:mt-0 font-mono text-[10px] bg-slate-100 px-3 py-1.5 rounded text-slate-500 tracking-wider">SYSTEM STATUS: HTTP 200 OK</div>
+    <footer class="border-t border-slate-200 bg-white">
+      <div class="max-w-5xl mx-auto px-6 py-5 text-xs text-slate-400">
+        SieSika by ArakNet Core &copy; ${new Date().getFullYear()}
       </div>
     </footer>
+
+    <script>
+      (function () {
+        var TOKEN_KEY = 'siesika_sandbox_token';
+        var tokenInput = document.getElementById('sandbox-token');
+        var clearBtn = document.getElementById('sandbox-clear-token');
+
+        function saveToken(value) {
+          try { localStorage.setItem(TOKEN_KEY, value || ''); } catch (e) {}
+        }
+
+        if (tokenInput) {
+          try {
+            var saved = localStorage.getItem(TOKEN_KEY);
+            if (saved) tokenInput.value = saved;
+          } catch (e) {}
+
+          tokenInput.addEventListener('input', function () {
+            saveToken(tokenInput.value.trim());
+          });
+        }
+
+        if (clearBtn && tokenInput) {
+          clearBtn.addEventListener('click', function () {
+            tokenInput.value = '';
+            saveToken('');
+          });
+        }
+
+        var activeTabClasses = ['text-brand-primary', 'border-brand-primary'];
+        var inactiveTabClasses = ['text-slate-400', 'border-transparent'];
+
+        document.querySelectorAll('[data-endpoint]').forEach(function (panel) {
+          var tabs = panel.querySelectorAll('[data-tab]');
+          var views = panel.querySelectorAll('[data-panel]');
+
+          function activateTab(name) {
+            tabs.forEach(function (t) {
+              var isMatch = t.getAttribute('data-tab') === name;
+              t.classList.remove.apply(t.classList, isMatch ? inactiveTabClasses : activeTabClasses);
+              t.classList.add.apply(t.classList, isMatch ? activeTabClasses : inactiveTabClasses);
+            });
+            views.forEach(function (v) {
+              v.classList.toggle('hidden', v.getAttribute('data-panel') !== name);
+            });
+          }
+
+          tabs.forEach(function (tab) {
+            tab.addEventListener('click', function () {
+              activateTab(tab.getAttribute('data-tab'));
+            });
+          });
+
+          var sendBtn = panel.querySelector('[data-role="send"]');
+          if (!sendBtn) return;
+
+          sendBtn.addEventListener('click', function () {
+            var method = panel.getAttribute('data-method');
+            var authLevel = panel.getAttribute('data-auth');
+            var pathInput = panel.querySelector('[data-role="path"]');
+            var bodyInput = panel.querySelector('[data-role="body"]');
+            var responseOutput = panel.querySelector('[data-role="response-output"]');
+            var path = pathInput ? pathInput.value.trim() : panel.getAttribute('data-path');
+
+            var options = { method: method, headers: {} };
+
+            if (bodyInput) {
+              var raw = bodyInput.value.trim();
+              if (raw) {
+                try {
+                  JSON.parse(raw);
+                } catch (parseError) {
+                  responseOutput.textContent = 'Invalid JSON in request body: ' + parseError.message;
+                  responseOutput.classList.remove('text-slate-400', 'text-emerald-300');
+                  responseOutput.classList.add('text-red-300');
+                  activateTab('response');
+                  return;
+                }
+                options.body = raw;
+                options.headers['Content-Type'] = 'application/json';
+              }
+            }
+
+            if (authLevel !== 'Public' && tokenInput && tokenInput.value.trim()) {
+              options.headers['Authorization'] = 'Bearer ' + tokenInput.value.trim();
+            }
+
+            sendBtn.disabled = true;
+            var originalLabel = sendBtn.textContent;
+            sendBtn.textContent = 'Sending...';
+
+            fetch('/api/v1' + path, options)
+              .then(function (res) {
+                return res.json().catch(function () { return {}; }).then(function (json) {
+                  return { status: res.status, ok: res.ok, json: json };
+                });
+              })
+              .then(function (result) {
+                responseOutput.textContent = 'HTTP ' + result.status + '\\n\\n' + JSON.stringify(result.json, null, 2);
+                responseOutput.classList.remove('text-slate-400', 'text-red-300', 'text-emerald-300');
+                responseOutput.classList.add(result.ok ? 'text-emerald-300' : 'text-red-300');
+
+                if (result.json && result.json.data && result.json.data.token && tokenInput) {
+                  tokenInput.value = result.json.data.token;
+                  saveToken(result.json.data.token);
+                }
+              })
+              .catch(function (err) {
+                responseOutput.textContent = 'Request failed: ' + err.message;
+                responseOutput.classList.remove('text-slate-400', 'text-emerald-300');
+                responseOutput.classList.add('text-red-300');
+              })
+              .finally(function () {
+                sendBtn.disabled = false;
+                sendBtn.textContent = originalLabel;
+                activateTab('response');
+              });
+          });
+        });
+      })();
+    </script>
   </body>
   </html>
   `;

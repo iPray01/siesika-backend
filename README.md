@@ -28,6 +28,12 @@ npm start     # plain node
 
 Server runs at `http://localhost:5000`, root docs page at `http://localhost:5000/api/v1`.
 
+> **Schema note:** `db/init.sql` is the schema for a fresh database only — it is not a migration runner. If your database already existed before a column was added (e.g. `is_approved`), apply it manually:
+> ```sql
+> ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved BOOLEAN NOT NULL DEFAULT FALSE;
+> ```
+> Without it, register/login/admin-approve fail with `column "is_approved" does not exist`.
+
 ### Environment variables
 See `.env.example` for the full list. Notable ones:
 - `DATABASE_URL` — Neon Postgres connection string.
@@ -54,6 +60,16 @@ Full spec: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_01_FOUNDATION_AUTH.md`
 | PATCH | `/api/v1/admin/users/:id/approve` | Super Admin | Approve a user to unlock transacting |
 
 The last two admin endpoints are a deliberate, minimal exception pulled forward from Sprint 05 — see the note in `SPRINT_01_FOUNDATION_AUTH.md`.
+
+### API reference page & sandbox
+`GET /api/v1` renders a live reference page — the only source of endpoint docs; it is regenerated from a `sections` array in `api/index.js`, not hand-written markup. Each endpoint has three tabs:
+- **cURL** — a copyable command using the real request host.
+- **Try it** — an editable request (body/path) with a Send button that calls the real API on this server.
+- **Response** — the actual HTTP status and JSON body from the last send.
+
+A shared **Sandbox Bearer Token** field at the top of the page (persisted in the browser's `localStorage`) auto-fills from a successful `/auth/login` or `/auth/register` response, so Bearer/Super-Admin endpoints can be tried without manual copy-paste. Requests made from the sandbox are real, not mocked.
+
+**Caveat when editing that inline script:** it is embedded inside a Node.js template literal in `api/index.js`. A literal `\n` (or a stray backtick / `${`) typed directly in the client-side script source gets consumed by Node's own template-literal parsing at render time instead of reaching the browser — this previously caused a silent `SyntaxError` that made every tab on the page inert. Write `\\n` in the source when the client script needs a literal newline escape.
 
 ### Account gates
 - `is_suspended` — blocks login entirely (checked in `middleware/auth.js` and `authController.login`).
