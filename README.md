@@ -143,8 +143,26 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - Pending members can view the group dashboard (only *deposits*, out of scope this sprint, are restricted to active members) — they see their own `your_membership.status` so the client can render an awaiting-approval state.
 - Approve/reject only consumes a `pending` row (`UPDATE ... WHERE status = 'pending'`); re-approving an already-active member returns 404, not a silent success.
 
+## Implemented so far — Sprint 04 (Zero-Fee Internal Transfers & Vercel Serverless Crons)
+
+Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_04_INTERNAL_TRANSFERS_CRONS.md`
+
+### Endpoints
+
+| Method | Endpoint | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/v1/transfers/internal` | Bearer token + approved | Move Personal Susu balance into a Group the caller actively belongs to — zero fee, no MoMo call |
+| GET | `/api/v1/cron/vault-payouts` | Vercel Cron Secret | Find matured vaults, queue GH₵1.00-fee payouts per active member, trigger a Paystack bulk transfer |
+
+### Key implementation details
+- Internal transfer is entirely inside Postgres — both vault rows locked `FOR UPDATE` in one DB transaction, `gateway_fee = 0`, `status = 'success'` immediately, no `utils/paystack.js` call at all. Live-tested: atomic success, full rollback on insufficient balance, 403 for a group the caller isn't an active member of.
+- Cron idempotency needs no new schema: a vault is skipped on future runs once *any* `final_payout` transaction exists for it — `pending`, `success`, or `failed`. A failed payout is left for reconciliation, never auto-retried. Live-verified across two consecutive cron runs.
+- The withdrawal settlement logic from Sprint 02 was generalized (`settleWithdrawal` → `settleDebit`, `refundFailedWithdrawal` → `refundFailedDebit`, exported) rather than duplicated — Paystack's transfer webhooks look identical for a withdrawal and a maturity payout.
+- Live Paystack testing surfaced a real merchant-account constraint (not a code issue): bulk transfers require disabling "Transfer Confirmation" OTP in the Paystack dashboard. The refund-on-failure path was confirmed correct against this real failure.
+- Cron auth uses `crypto.timingSafeEqual` against `CRON_SECRET`, the same constant-time pattern as the Paystack webhook signature check.
+
 ### Not yet built
-Everything from Sprint 04 onward (zero-fee personal→group internal transfers, cron maturity payouts, full admin operations). Do not add routes for these ahead of their sprint.
+Everything from Sprint 05 onward (full admin operations: platform metrics, user search/suspend, failed-transaction reconciliation). Do not add routes for these ahead of their sprint.
 
 ## Project structure
 
@@ -154,10 +172,11 @@ server.js                 Local dev entrypoint (node/nodemon)
 config/db.js              Postgres pool
 config/fees.js            Deposit/withdrawal fee constants
 db/init.sql               Schema
-controllers/               Route handlers (auth, admin, vault, payment, group)
-routes/                    Route definitions (auth, users, admin, vaults, groups, payments, webhooks, transactions)
+controllers/               Route handlers (auth, admin, vault, payment, group, transfer, cron)
+routes/                    Route definitions (auth, users, admin, vaults, groups, payments, webhooks, transactions, transfers, cron)
 middleware/auth.js         verifyToken, requireSuperAdmin, requireApproved
 middleware/group.js        loadGroupVault, requireGroupMember, requireGroupAdmin
+middleware/cron.js         requireCronSecret
 middleware/rateLimiters.js authLimiter, apiLimiter
 utils/paystack.js          Paystack charge/transfer/webhook-signature helpers
 utils/validators.js        Shared input validation (phone, MoMo network, password, amount)
