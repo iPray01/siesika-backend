@@ -7,6 +7,7 @@ const authRoutes = require('../routes/authRoutes');
 const userRoutes = require('../routes/userRoutes');
 const adminRoutes = require('../routes/adminRoutes');
 const vaultRoutes = require('../routes/vaultRoutes');
+const groupRoutes = require('../routes/groupRoutes');
 const paymentRoutes = require('../routes/paymentRoutes');
 const webhookRoutes = require('../routes/webhookRoutes');
 const transactionRoutes = require('../routes/transactionRoutes');
@@ -80,9 +81,11 @@ app.get('/api/v1', (req, res) => {
     'Bearer Token': 'text-brand-primary',
     'Super Admin': 'text-brand-accent',
     'Gateway Signature': 'text-brand-accent',
+    'Group Member': 'text-brand-primary',
+    'Group Admin': 'text-brand-accent',
   };
 
-  const tokenAuthLevels = ['Bearer Token', 'Super Admin'];
+  const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin'];
 
   const buildCurl = (ep) => {
     const lines = [`curl -X ${ep.method} '${origin}/api/v1${ep.path}'`];
@@ -244,6 +247,59 @@ app.get('/api/v1', (req, res) => {
         },
       ],
     },
+    {
+      title: 'Syndicate Groups',
+      note: 'Sprint 03 — goal-based groups with admin-gated membership. Group name and maturity date are required; totals are calculated dynamically from active members, never stored.',
+      endpoints: [
+        {
+          method: 'POST',
+          path: '/vaults/group',
+          auth: 'Bearer Token',
+          description: 'Create a syndicate group. The caller becomes its owner, active immediately.',
+          body: { title: 'Rent Susu 2027', maturity_date: '2027-06-30', target_amount: 1000 },
+          note: 'target_amount is the owner’s own individual target, optional (defaults to 0).',
+        },
+        {
+          method: 'GET',
+          path: '/vaults/group',
+          auth: 'Bearer Token',
+          description: 'List every group the caller belongs to, including pending/rejected memberships.',
+          body: null,
+        },
+        {
+          method: 'GET',
+          path: '/vaults/group/:id',
+          auth: 'Group Member',
+          description: 'Group dashboard: dynamic total target, dynamic pool balance, active member count, and each active member’s individual target/progress.',
+          body: null,
+          note: 'Any pending or active member can view. Replace :id with a real group id.',
+        },
+        {
+          method: 'POST',
+          path: '/vaults/group/:id/join',
+          auth: 'Bearer Token',
+          description: 'Request membership in a group with an individual target. Starts pending — cannot deposit until a group admin approves.',
+          body: { target_amount: 200 },
+          note: 'Replace :id with a real group id. One request per user per group.',
+        },
+        {
+          method: 'GET',
+          path: '/vaults/group/:id/members/pending',
+          auth: 'Group Admin',
+          description: 'List membership requests awaiting approval for this group.',
+          body: null,
+          note: 'Replace :id with a real group id.',
+        },
+        {
+          method: 'PATCH',
+          path: '/vaults/group/:id/members/:userId/status',
+          auth: 'Group Admin',
+          description: 'Approve or reject a pending membership request.',
+          body: { status: 'active' },
+          note: 'status must be "active" or "rejected". Replace :id and :userId with real ids.',
+        },
+      ],
+    },
   ];
 
   const renderEndpoint = (ep) => {
@@ -355,7 +411,7 @@ app.get('/api/v1', (req, res) => {
     <div class="border-b border-slate-200 bg-white">
       <div class="max-w-5xl mx-auto px-6 py-10">
         <h1 class="text-3xl font-bold tracking-tight text-brand-primary">API Reference</h1>
-        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–02 — Foundation/Auth and Personal Susu/Payments. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
+        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–03 — Foundation/Auth, Personal Susu/Payments, and Syndicate Groups. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
         <div class="mt-5 flex flex-wrap gap-x-8 gap-y-2 text-xs font-mono text-slate-500 border-t border-slate-100 pt-4">
           <span><span class="text-slate-400">Base URL</span> &nbsp; /api/v1</span>
           <span><span class="text-slate-400">Database</span> &nbsp; Neon PostgreSQL</span>
@@ -519,6 +575,7 @@ app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/vaults', vaultRoutes);
+app.use('/api/v1/vaults/group', groupRoutes);
 app.use('/api/v1/payments', paymentRoutes);
 app.use('/api/v1/webhooks', webhookRoutes);
 app.use('/api/v1/transactions', transactionRoutes);

@@ -21,12 +21,30 @@ const isValidAmount = (amount, { max = MAX_TRANSACTION_AMOUNT } = {}) => {
   return Number.isFinite(n) && n > 0 && n <= max;
 };
 
+const MAX_TITLE_LENGTH = 120; // matches vaults.title VARCHAR(120)
+
+const isValidTitle = (title, { max = MAX_TITLE_LENGTH } = {}) =>
+  typeof title === 'string' && title.trim().length > 0 && title.trim().length <= max;
+
+// Strictly a future calendar date — a savings goal maturing "today" or in the past isn't valid.
+const isFutureDate = (dateString) => {
+  if (typeof dateString !== 'string') return false;
+  const date = new Date(dateString);
+  if (Number.isNaN(date.getTime())) return false;
+  const todayMidnight = new Date();
+  todayMidnight.setHours(0, 0, 0, 0);
+  return date.getTime() > todayMidnight.getTime();
+};
+
 module.exports = {
   ALLOWED_MOMO_NETWORKS,
   MIN_PASSWORD_LENGTH,
   MAX_TRANSACTION_AMOUNT,
+  MAX_TITLE_LENGTH,
   isValidPhoneNumber,
   isValidMomoNetwork,
   isValidPassword,
   isValidAmount,
+  isValidTitle,
+  isFutureDate,
 };
