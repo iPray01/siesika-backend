@@ -17,7 +17,7 @@ const loadGroupVault = async (req, res, next) => {
     req.groupVault = result.rows[0];
     next();
   } catch (error) {
-    console.error('Load Group Vault Error:', error);
+    req.log.error({ err: error }, 'Load Group Vault Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -40,7 +40,7 @@ const requireGroupMember = async (req, res, next) => {
     req.membership = membership;
     next();
   } catch (error) {
-    console.error('Require Group Member Error:', error);
+    req.log.error({ err: error }, 'Require Group Member Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -63,7 +63,7 @@ const requireGroupAdmin = async (req, res, next) => {
     req.membership = membership;
     next();
   } catch (error) {
-    console.error('Require Group Admin Error:', error);
+    req.log.error({ err: error }, 'Require Group Admin Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

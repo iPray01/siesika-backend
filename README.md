@@ -40,9 +40,28 @@ See `.env.example` for the full list. Notable ones:
 - `DATABASE_URL` — Neon Postgres connection string.
 - `JWT_SECRET`, `JWT_EXPIRES_IN` — auth token signing.
 - `ARKESEL_API_KEY`, `ARKESEL_SENDER_ID` — OTP SMS delivery.
-- `SMS_SANDBOX_MODE` — defaults to `true`. While true, forgot-password OTPs are logged to the console instead of sent via Arkesel, so no SMS credits are burned in development. Set to `false` (and provide a real `ARKESEL_API_KEY`) to send live SMS.
+- `SMS_SANDBOX_MODE` — defaults to `true`. While true, forgot-password OTPs are logged to the console instead of sent via Arkesel, so no SMS credits are burned in development. Set to `false` (and provide a real `ARKESEL_API_KEY`) to send live SMS. `api/index.js` logs a startup warning if `NODE_ENV=production` and this is still not `false`, so forgetting to flip it doesn't fail silently.
 - `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY` — deposit/withdrawal calls hit Paystack's real API directly (test-mode keys hit their test environment). There is no sandbox toggle for payments the way there is for SMS.
 - `CORS_ALLOWED_ORIGINS` — comma-separated frontend origins. Unset in dev (permissive); set explicitly before deploying to production.
+
+## Testing
+
+```bash
+npm test              # runs the full suite once
+npm run test:coverage # same, with a coverage report
+```
+
+Unit tests (`tests/unit/`) cover the pure validation and Paystack helper functions. Integration tests (`tests/integration/`) drive real HTTP requests against the actual Express app and hit the real local Postgres database configured in `.env` — this project's risk lives in SQL and multi-statement DB transactions, not pure functions, so that's where the tests are too. Full rationale, test-data isolation, and rate-limit handling in `tests/README.md`.
+
+## Logging
+
+Structured logging via [pino](https://getpino.io) — `utils/logger.js` (the shared logger instance) and `middleware/requestLogger.js` (per-request logging via `pino-http`, mounted first in `api/index.js` so every request is logged regardless of what happens downstream).
+
+- Every request gets a correlation id (`req.id`), echoed back as the `X-Request-Id` response header on every response, success or error. A user reporting "I got an error" can hand you that header value, and it's directly greppable in the logs — it appears on every log line for that request, including the full error object and stack trace if one occurred.
+- `pino-http`'s default request serializer logs every header, which would put the `Authorization` bearer token straight into the logs — `requestLogger.js` overrides it to log only `method`/`url`/`id`.
+- Pretty-printed, colorized in local dev; structured JSON lines in production (`NODE_ENV=production`) — JSON is what Vercel's log viewer (or any log aggregator / error-tracking service wired in later) can actually parse field-by-field, unlike a free-form `console.error('X:', err)` string.
+- Route handlers use `req.log.error({ err }, 'Some Error')` (a request-scoped child logger — automatically includes that request's id). Code with no request in scope (webhook settlement helpers, the rate-limit store's cleanup, `cronController`'s per-beneficiary reservation) imports the shared `logger` from `utils/logger.js` directly instead.
+- `LOG_LEVEL` env var controls verbosity (see `.env.example`). `npm test` forces `LOG_LEVEL=silent` so test output stays focused on Jest's own pass/fail reporting.
 
 ## Security Controls
 
@@ -54,7 +73,7 @@ Cuts across sprints, so it's documented once here rather than duplicated per spr
 | `trust proxy` set | `api/index.js` | Without it, behind Vercel's proxy `req.ip`/`req.protocol` reflect the proxy, not the client — breaking rate limiting and the reference page's cURL host. |
 | CORS allowlist via `CORS_ALLOWED_ORIGINS` | `api/index.js` | Restricts cross-origin requests to known frontends in production; permissive by default in dev. |
 | `express.json({ limit: '20kb' })` | `api/index.js` | Oversized-payload DoS. |
-| Rate limiting — 10/15min on auth endpoints, 300/15min general | `middleware/rateLimiters.js`, `routes/authRoutes.js` | Brute-force login, credential stuffing, and reset-OTP guessing (the OTP itself has ~16.7M combinations but is only safe if guessing is throttled). Live-tested: 8th rapid login attempt in a window returns 429. |
+| Rate limiting — 10/15min on auth endpoints, 300/15min general, DB-backed store | `middleware/rateLimiters.js`, `middleware/pgRateLimitStore.js`, `routes/authRoutes.js` | Brute-force login, credential stuffing, and reset-OTP guessing. The counter store is Postgres-backed (`rate_limit_windows`), not in-memory — an in-memory store can't enforce a limit across Vercel's separate serverless function instances, which don't share memory. Live-tested: 11th rapid login attempt in a window returns 429, and — critically — a second, entirely separate Node process immediately sees the same exhausted limit instead of starting with its own fresh quota. |
 | Global JSON error handler + JSON 404 | `api/index.js` | Malformed request bodies and unmatched routes previously fell through to Express's default HTML error page, which can include a stack trace in non-production. Now always clean JSON, no stack traces. |
 | JWT algorithm pinned (`algorithms: ['HS256']` on verify, `algorithm: 'HS256'` on sign) | `middleware/auth.js`, `controllers/authController.js` | Algorithm-confusion attacks, where a forged token claims a different algorithm than the server expects. |
 | Login timing equalized (dummy `bcrypt.compare` for nonexistent accounts) | `controllers/authController.js` | Without this, "no such account" returned instantly while "wrong password" took ~70ms of real bcrypt work — the gap lets an attacker enumerate registered phone numbers purely from response time. Live-measured: both cases now land in the same ~70–95ms band. |
@@ -62,8 +81,24 @@ Cuts across sprints, so it's documented once here rather than duplicated per spr
 | Constant-time webhook signature comparison (`crypto.timingSafeEqual`) | `utils/paystack.js` | A plain `===` string comparison leaks how many leading bytes matched via response timing, letting an attacker recover a valid Paystack signature byte-by-byte. |
 | Input validation: phone format, MoMo network allowlist, password ≥ 8 chars, amount bounds | `utils/validators.js`, used in `authController`, `vaultController`, `paymentController` | Malformed/malicious input reaching the DB or Paystack. Amount validation specifically uses `Number.isFinite`, not `isNaN` — `isNaN(Infinity)` is `false`, so the old check let `"Infinity"` through as a valid amount. |
 | Reused (constant) DB-level user role/status lookup on every request, not the JWT's stale claims | `middleware/auth.js` (pre-existing, Sprint 01) | A demoted/suspended user's still-valid-looking JWT can't retain old privileges — every request re-checks `sys_role`/`is_suspended`/`is_approved` from the database. |
+| JWT `token_version` claim, bumped on password reset | `users.token_version`, `authController.js`, `middleware/auth.js` | A token issued before a password reset (e.g. one an attacker obtained via a compromised password) staying valid for its full 7-day life even after the password changes — resetting a password now actually revokes every session that predates it. |
+| Idempotency-Key support on money-moving endpoints | `utils/idempotency.js`, deposit/withdraw/internal-transfer controllers | Duplicate execution from a client retry after a network timeout (a normal MoMo/mobile-network failure mode) — without it, a retried request would double-charge, double-withdraw, or double-transfer. Enforced at the DB level via a partial unique index, not just app logic, so a genuine race between two identical-key requests can't both succeed. |
 
 **Known accepted risk, not fixed:** registration and login both reveal whether a phone number is already registered (409 on register, and account-suspended detail post-password-check on login) — standard UX tradeoff for most consumer apps, not hardened further here.
+
+## Database & Connection Pooling
+
+`config/db.js` uses `pg`, not `@neondatabase/serverless` — a deliberate decision, not an oversight, despite the sprints README's "Shared Product Context" naming the latter.
+
+**Why not switch drivers:** `@neondatabase/serverless`'s `Pool` only works against Neon's own WebSocket proxy infrastructure. Local development here connects to a plain `localhost` Postgres instance (no Neon proxy in front of it) — switching would have broken `npm run dev` entirely unless a local WebSocket proxy container were also introduced, which is new operational overhead nobody asked for. `@neondatabase/serverless` also offers a simpler HTTP `neon()` tagged-template function, but that supports only one-shot queries with no session/transaction state — incompatible with this codebase, which relies on `db.pool.connect()` → `BEGIN` → (locked reads, multiple writes) → `COMMIT` for every money-moving operation (deposits, withdrawals, transfers, group approvals, cron payouts).
+
+**What actually fixes the named problem** ("cold starts can exhaust Neon's connection cap under load") without any of that risk:
+- `config/db.js` now sets an explicit, small `max` pool size in production (`3`, vs. `pg`'s default of `10`) — each serverless function instance holds far fewer connections, so a burst of concurrent invocations doesn't multiply as fast.
+- Production `DATABASE_URL` should use Neon's **pooled** connection string (the `-pooler` hostname — see `.env.example`), which multiplexes many client connections onto a small number of real Postgres backends via PgBouncer on Neon's own infrastructure. This is Neon's own documented recommendation for serverless deployments using a standard driver, not a workaround.
+- Local dev is completely unaffected either way — plain Postgres, no pooler needed, `max: 10`.
+- The ~15 lines of dead commented-out duplicate pool config were removed from the file.
+
+If a genuine need for `@neondatabase/serverless` arises later (e.g. deploying to the Edge runtime, where raw TCP/WebSocket connections aren't available at all), it should come with an explicit local-dev story (a documented proxy setup), not a silent swap.
 
 ## Implemented so far — Sprint 01 (Foundation, Auth & Password Recovery)
 
@@ -198,10 +233,36 @@ middleware/auth.js         verifyToken, requireSuperAdmin, requireAdminStaff, re
 middleware/group.js        loadGroupVault, requireGroupMember, requireGroupAdmin
 middleware/cron.js         requireCronSecret
 middleware/rateLimiters.js authLimiter, apiLimiter
+middleware/pgRateLimitStore.js Postgres-backed Store for express-rate-limit
+middleware/requestLogger.js Per-request structured logging (pino-http)
 utils/paystack.js          Paystack charge/transfer/webhook-signature helpers
-utils/validators.js        Shared input validation (phone, MoMo network, password, amount)
+utils/validators.js        Shared input validation (phone, MoMo network, password, amount, pagination)
+utils/logger.js            Shared pino logger instance
 sprints/                    Sprint specs — source of truth for scope
+tests/                      Jest + Supertest — see tests/README.md
+jest.config.js              Jest configuration
 ```
+
+## Known Gaps / Backlog
+
+A system-wide review after Sprint 05 (all V1.1 sprints implemented) surfaced items worth tracking. None block the sprints as specified — these are hardening/production-readiness work, not missing features.
+
+**Fixed:**
+- ~~Personal vault `title` could be saved as an empty string (`"   "` passed validation).~~ Fixed — `createPersonalVault` now uses the shared `isValidTitle` validator. See `SPRINT_02_PERSONAL_SUSU_PAYMENTS.md`.
+- ~~`full_name` at registration/profile-update was only checked for truthiness, not length or whitespace-only content~~ — an overlong name hit the DB's `VARCHAR(100)` as a raw 500 instead of a clean 400. Fixed — new `isValidFullName` validator. See `SPRINT_01_FOUNDATION_AUTH.md`.
+- ~~No idempotency keys on deposit/withdraw/internal-transfer POSTs~~ — a client retry after a network timeout would double-submit. Fixed — optional `Idempotency-Key` header, DB-enforced via a partial unique index (`utils/idempotency.js`), fully backward compatible. Live-tested including the concurrent-race path. See `SPRINT_02_PERSONAL_SUSU_PAYMENTS.md` and `SPRINT_04_INTERNAL_TRANSFERS_CRONS.md`.
+- ~~Password reset didn't invalidate existing JWTs~~ — a stolen token survived a password reset until its natural expiry. Fixed — `users.token_version`, embedded in every JWT and bumped on reset; `verifyToken` rejects a stale version. Live-tested. See `SPRINT_01_FOUNDATION_AUTH.md`.
+- ~~Rate limiter used in-memory storage~~, which can't enforce a limit across Vercel's separate serverless function instances. Fixed — a custom Postgres-backed `Store` (`middleware/pgRateLimitStore.js`, table `rate_limit_windows`). Live-tested: a second, independent Node process immediately observes the same exhausted limit instead of getting its own fresh quota.
+- ~~`config/db.js` used plain `pg` with no explicit pool sizing, plus ~15 lines of dead commented-out code.~~ **Not** fixed by switching to `@neondatabase/serverless` — see "Database & Connection Pooling" below for why that would have silently broken local development, and what was done instead.
+- ~~`SMS_SANDBOX_MODE=true` by default, with no safeguard if forgotten before a production launch.~~ Fixed — `api/index.js` logs a loud startup warning when `NODE_ENV=production` and sandbox mode is still on. The default itself is unchanged (still safe by default); this only closes the "silently forgot to flip it" failure mode. Live-verified against all three cases (prod+sandbox-on warns, prod+sandbox-off silent, dev silent).
+- ~~No automated test suite.~~ Fixed — Jest + Supertest, `npm test`. Unit tests for `utils/validators.js`/`utils/paystack.js` (69 assertions total across the suite); integration tests drive real HTTP requests against the real local Postgres DB (auth flow including the `token_version` invalidation regression, and `internalTransfer`'s idempotency behavior including a direct DB-level unique-constraint check). Full strategy and rationale in `tests/README.md`. Building this surfaced one more real gap: `utils/paystack.js`'s `toBankCode` was never exported — fixed alongside.
+- ~~No structured logging or error tracking~~ — only `console.error` scattered through the code, no request logs, no correlation between a user's error report and what actually happened server-side. Fixed — pino-based structured logging with per-request correlation ids (`X-Request-Id` on every response), see **Logging** above. Every `console.error`/`console.log`/`console.warn` in application code was converted; building this caught two real bugs where the mechanical conversion would have thrown `ReferenceError: req is not defined` inside standalone helper functions (`paymentController.refundFailedDebit`, `cronController.reservePayout`, `adminController.fetchLiveGatewayStatus`) — fixed by using the shared `logger` directly in those, not `req.log`. Verified live: a genuine 500 (invalid UUID passed to a route) produced a structured log line with the real Postgres error, full stack trace, and a request id matching the response header exactly.
+- ~~`GET /transactions` (a user's own history) had no pagination~~, unlike the admin listings added in Sprint 05. Fixed — same `limit`/`offset`/`clampInt` pattern (now factored into `utils/validators.js` so both share one implementation instead of two copies). 4 new tests, including that an out-of-range `limit` is clamped rather than rejected.
+
+**Open:**
+1. **Test coverage is a foundation, not exhaustive** — Paystack-calling code paths (deposit charge, withdrawal transfer, cron bulk payout) are still only verified manually against Paystack's real test API, not automated. See `tests/README.md` "What's not covered."
+
+**Not gaps — deliberately out of scope per spec:** rotational week-by-week Susu payouts, automated recurring MoMo pull debits, micro-lending, automated credit scoring.
 
 ## Keeping this README current
 

@@ -135,6 +135,7 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
 
 module.exports = {
   toProviderCode,
+  toBankCode,
   toPesewas,
   chargeMomo,
   createTransferRecipient,

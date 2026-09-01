@@ -1,5 +1,5 @@
 const db = require('../config/db');
-const { MAX_TRANSACTION_AMOUNT } = require('../utils/validators');
+const { MAX_TRANSACTION_AMOUNT, isValidTitle } = require('../utils/validators');
 
 /**
  * Create the authenticated user's Personal Susu vault
@@ -18,8 +18,10 @@ const createPersonalVault = async (req, res) => {
       return res.status(400).json({ success: false, message: `target_amount must be between 0 and ${MAX_TRANSACTION_AMOUNT}.` });
     }
 
-    if (title !== undefined && (typeof title !== 'string' || title.trim().length > 120)) {
-      return res.status(400).json({ success: false, message: 'title must be a string of at most 120 characters.' });
+    // isValidTitle rejects empty/whitespace-only strings too, not just overlong ones —
+    // the earlier inline check here let "   " through and stored it as "".
+    if (title !== undefined && !isValidTitle(title)) {
+      return res.status(400).json({ success: false, message: 'title must be a non-empty string of at most 120 characters.' });
     }
 
     const existing = await db.query(
@@ -70,7 +72,7 @@ const createPersonalVault = async (req, res) => {
     if (error.code === '23505') {
       return res.status(409).json({ success: false, message: 'You already have a personal vault.' });
     }
-    console.error('Create Personal Vault Error:', error);
+    req.log.error({ err: error }, 'Create Personal Vault Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -98,7 +100,7 @@ const getPersonalVault = async (req, res) => {
 
     return res.status(200).json({ success: true, data: result.rows[0] });
   } catch (error) {
-    console.error('Get Personal Vault Error:', error);
+    req.log.error({ err: error }, 'Get Personal Vault Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

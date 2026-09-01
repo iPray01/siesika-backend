@@ -61,7 +61,7 @@ const createGroup = async (req, res) => {
       client.release();
     }
   } catch (error) {
-    console.error('Create Group Error:', error);
+    req.log.error({ err: error }, 'Create Group Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -84,7 +84,7 @@ const listGroups = async (req, res) => {
 
     return res.status(200).json({ success: true, data: result.rows });
   } catch (error) {
-    console.error('List Groups Error:', error);
+    req.log.error({ err: error }, 'List Groups Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -126,7 +126,7 @@ const getGroupDashboard = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Get Group Dashboard Error:', error);
+    req.log.error({ err: error }, 'Get Group Dashboard Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -161,7 +161,7 @@ const joinGroup = async (req, res) => {
     if (error.code === '23505') {
       return res.status(409).json({ success: false, message: 'You have already requested or hold membership in this group.' });
     }
-    console.error('Join Group Error:', error);
+    req.log.error({ err: error }, 'Join Group Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -183,7 +183,7 @@ const listPendingMembers = async (req, res) => {
 
     return res.status(200).json({ success: true, data: result.rows });
   } catch (error) {
-    console.error('List Pending Members Error:', error);
+    req.log.error({ err: error }, 'List Pending Members Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -219,7 +219,7 @@ const updateMemberStatus = async (req, res) => {
       data: result.rows[0],
     });
   } catch (error) {
-    console.error('Update Member Status Error:', error);
+    req.log.error({ err: error }, 'Update Member Status Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

@@ -19,6 +19,7 @@ CREATE TABLE users (
     sys_role platform_role NOT NULL DEFAULT 'user',
     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
     is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    token_version INTEGER NOT NULL DEFAULT 1,
     reset_otp VARCHAR(6),
     reset_otp_expires TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -60,6 +61,7 @@ CREATE TABLE transactions (
     status tx_status NOT NULL DEFAULT 'pending',
     gateway_reference VARCHAR(100) UNIQUE,
     failure_reason TEXT,
+    idempotency_key VARCHAR(100),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -72,3 +74,20 @@ CREATE INDEX idx_transactions_ref ON transactions(gateway_reference);
 -- One personal vault per user (Sprint 02) — DB-level guard against a race
 -- creating two personal vaults from concurrent duplicate requests.
 CREATE UNIQUE INDEX idx_one_personal_vault_per_user ON vaults(created_by) WHERE v_type = 'personal';
+
+-- Idempotency guard: a client-supplied Idempotency-Key header can only ever back one
+-- transaction per user. NULL keys never collide with each other (partial index), so this
+-- has no effect on requests that don't supply one.
+CREATE UNIQUE INDEX idx_transactions_idempotency ON transactions(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- 5. Rate Limit Windows Table
+-- Shared, DB-backed store for express-rate-limit — Vercel's serverless functions don't
+-- share the default in-memory store across instances, so counters would reset per cold
+-- start and the limit wouldn't actually be enforced platform-wide in production.
+CREATE TABLE rate_limit_windows (
+    rl_key VARCHAR(255) NOT NULL,
+    window_start TIMESTAMP WITH TIME ZONE NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (rl_key, window_start)
+);
+CREATE INDEX idx_rate_limit_windows_start ON rate_limit_windows(window_start);

@@ -2,11 +2,18 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../config/db');
-const { isValidPhoneNumber, isValidMomoNetwork, isValidPassword, MIN_PASSWORD_LENGTH } = require('../utils/validators');
+const {
+  isValidPhoneNumber,
+  isValidMomoNetwork,
+  isValidPassword,
+  isValidFullName,
+  MIN_PASSWORD_LENGTH,
+  MAX_FULL_NAME_LENGTH,
+} = require('../utils/validators');
 
 const signToken = (user) =>
   jwt.sign(
-    { userId: user.id, sys_role: user.sys_role },
+    { userId: user.id, sys_role: user.sys_role, tokenVersion: user.token_version },
     process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRES_IN || '7d', algorithm: 'HS256' }
   );
@@ -29,6 +36,10 @@ const register = async (req, res) => {
         success: false,
         message: 'Full name, phone number, MoMo network, and password are required.'
       });
+    }
+
+    if (!isValidFullName(full_name)) {
+      return res.status(400).json({ success: false, message: `full_name must be non-empty and at most ${MAX_FULL_NAME_LENGTH} characters.` });
     }
 
     if (!isValidPhoneNumber(phone_number)) {
@@ -61,12 +72,13 @@ const register = async (req, res) => {
     const result = await db.query(
       `INSERT INTO users (full_name, phone_number, momo_network, password_hash)
        VALUES ($1, $2, $3, $4)
-       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, created_at`,
+       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, token_version, created_at`,
       [full_name.trim(), phone_number.trim(), momo_network.toUpperCase().trim(), password_hash]
     );
 
     const newUser = result.rows[0];
     const token = signToken(newUser);
+    delete newUser.token_version; // internal only — never leak it in the response body
 
     return res.status(201).json({
       success: true,
@@ -77,7 +89,7 @@ const register = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Registration Error:', error);
+    req.log.error({ err: error }, 'Registration Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -98,7 +110,7 @@ const login = async (req, res) => {
     }
 
     const result = await db.query(
-      `SELECT id, full_name, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved
+      `SELECT id, full_name, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, token_version
        FROM users
        WHERE phone_number = $1`,
       [phone_number.trim()]
@@ -126,6 +138,7 @@ const login = async (req, res) => {
 
     const token = signToken(user);
     delete user.password_hash;
+    delete user.token_version;
 
     return res.status(200).json({
       success: true,
@@ -136,7 +149,7 @@ const login = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Login Error:', error);
+    req.log.error({ err: error }, 'Login Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -163,7 +176,7 @@ const getMe = async (req, res) => {
       data: result.rows[0] 
     });
   } catch (error) {
-    console.error('Profile Fetch Error:', error);
+    req.log.error({ err: error }, 'Profile Fetch Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -182,6 +195,10 @@ const updateMe = async (req, res) => {
         success: false,
         message: 'Provide at least one field to update (full_name, momo_network, or phone_number).'
       });
+    }
+
+    if (full_name && !isValidFullName(full_name)) {
+      return res.status(400).json({ success: false, message: `full_name must be non-empty and at most ${MAX_FULL_NAME_LENGTH} characters.` });
     }
 
     if (phone_number && !isValidPhoneNumber(phone_number)) {
@@ -232,7 +249,7 @@ const updateMe = async (req, res) => {
       data: result.rows[0],
     });
   } catch (error) {
-    console.error('Update Profile Error:', error);
+    req.log.error({ err: error }, 'Update Profile Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -274,7 +291,7 @@ const forgotPassword = async (req, res) => {
     const smsSandboxMode = process.env.SMS_SANDBOX_MODE !== 'false';
 
     if (smsSandboxMode || !process.env.ARKESEL_API_KEY) {
-      console.log(`[SMS SANDBOX] To: ${formattedPhone} | OTP: ${otp} | Message: ${smsMessage}`);
+      req.log.info({ phone: formattedPhone, otp }, 'SMS sandbox: OTP not sent, logged instead');
     } else {
       // Live dispatch via Arkesel SMS API v2
       try {
@@ -294,10 +311,10 @@ const forgotPassword = async (req, res) => {
         const arkeselData = await arkeselResponse.json();
 
         if (!arkeselResponse.ok || arkeselData.status === 'error') {
-          console.error('Arkesel SMS Gateway Error:', arkeselData);
+          req.log.error({ err: arkeselData }, 'Arkesel SMS Gateway Error');
         }
       } catch (smsError) {
-        console.error('Failed to trigger Arkesel SMS network request:', smsError);
+        req.log.error({ err: smsError }, 'Failed to trigger Arkesel SMS network request');
       }
     }
 
@@ -306,7 +323,7 @@ const forgotPassword = async (req, res) => {
       message: 'Password reset OTP sent successfully.' 
     });
   } catch (error) {
-    console.error('Forgot Password Error:', error);
+    req.log.error({ err: error }, 'Forgot Password Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -348,18 +365,21 @@ const resetPassword = async (req, res) => {
     const hashedPassword = await bcrypt.hash(new_password, salt);
 
     await db.query(
-      `UPDATE users 
-       SET password_hash = $1, reset_otp = NULL, reset_otp_expires = NULL, updated_at = CURRENT_TIMESTAMP 
+      `UPDATE users
+       SET password_hash = $1, reset_otp = NULL, reset_otp_expires = NULL,
+           token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP
        WHERE id = $2`,
       [hashedPassword, user.id]
     );
 
-    return res.status(200).json({ 
-      success: true, 
-      message: 'Password reset successfully. You can now log in with your new credentials.' 
+    return res.status(200).json({
+      success: true,
+      // token_version bump means any bearer token issued before this reset is now rejected —
+      // if the password was compromised, so was any session token obtained with it.
+      message: 'Password reset successfully. All existing sessions have been signed out — log in with your new credentials.'
     });
   } catch (error) {
-    console.error('Reset Password Error:', error);
+    req.log.error({ err: error }, 'Reset Password Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

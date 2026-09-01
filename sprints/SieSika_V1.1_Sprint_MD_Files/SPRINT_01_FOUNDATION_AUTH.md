@@ -55,6 +55,15 @@ Create and migrate:
 ### External-Attacker Hardening (cross-sprint)
 A dedicated pass added rate limiting, JWT algorithm pinning, a login timing-side-channel fix, and input validation — full table and rationale in the root `README.md`'s **Security Controls** section rather than duplicated here. Also applies helmet security headers and a CORS allowlist at the app level (`api/index.js`), which benefit every sprint's routes, not just Sprint 01's.
 
+A later pass added: a Postgres-backed rate-limit store (fixing enforcement across Vercel's serverless instances), a production-safety startup warning for `SMS_SANDBOX_MODE`, an automated Jest/Supertest test suite (`npm test`, see `tests/README.md`) covering this sprint's auth flow including the `token_version` invalidation regression, and structured logging (`pino`) with per-request correlation ids across every route in every sprint. Full writeups in `README.md`'s **Known Gaps / Backlog**, **Database & Connection Pooling**, **Testing**, and **Logging** sections.
+
+### Bug Fix: password reset didn't invalidate existing tokens
+Found during a post-Sprint-05 gap review. `verifyToken` already re-checks `is_suspended`/`is_approved`/`sys_role` from the DB on every request, so those take effect immediately — but nothing tied a JWT's validity to the password that was current when it was issued. A stolen token survived a password reset until its natural 7-day expiry, meaning resetting a compromised password didn't actually revoke a session an attacker already held.
+
+Fixed with token versioning: `users.token_version INTEGER NOT NULL DEFAULT 1`. `signToken` embeds it as `tokenVersion` in the JWT payload; `verifyToken` rejects a token whose `tokenVersion` claim doesn't match the user's current `token_version` (401 "Session invalidated. Please log in again."); `resetPassword` increments `token_version` in the same `UPDATE` that changes `password_hash`, atomically invalidating every previously issued token. Live-tested: a token that worked before a reset is rejected immediately after, and a fresh login post-reset works normally.
+
+Deploy note: this instantly signs out anyone holding a token issued before this change deploys (old tokens carry no `tokenVersion` claim, which never matches the DB's default of `1`). Expected one-time effect, not a bug.
+
 ### Admin Approval Gate
 - Registration always creates the account with `is_approved = FALSE`.
 - Login and profile routes (`/auth/login`, `/users/me`) remain available to unapproved users so they can see their pending status.
@@ -81,3 +90,6 @@ Financial deposits, withdrawals, syndicate management, payouts, credit scoring, 
 - Each endpoint card has a **cURL** tab (copyable, real host), a **Try it** tab (editable body/path + Send button that calls the real API), and a **Response** tab. A shared **Sandbox Bearer Token** field (persisted in `localStorage`) auto-fills from a successful login/register response so authenticated endpoints can be tried without manual copy-paste.
 - Requests from the sandbox hit this server for real — not a mock. A visible notice on the page says so.
 - **Known-bug note:** the sandbox's inline `<script>` build must never contain a raw `\n` (or a literal backtick / `${`) typed directly in the source — it lives inside a Node.js template literal, so `\n` is consumed as a real newline at render time instead of reaching the browser as an escape sequence, which breaks the *entire* client script with a silent `SyntaxError` (symptom: every tab looks inert/unclickable, not just one). Escape it as `\\n` in the source when the client-side script needs a literal `\n`.
+
+### Bug Fix: `full_name` validation gap
+Found during a post-Sprint-05 system-wide gap review: `register` and `updateMe` only checked `full_name` for truthiness, never for length or whitespace-only content. `full_name: "   "` (truthy, whitespace) passed validation and was stored as `""` after `.trim()`; an over-100-character name hit the DB's `VARCHAR(100)` constraint directly, surfacing as a raw 500 instead of a clean 400. Fixed with a new `isValidFullName` validator (`utils/validators.js` — non-empty after trim, ≤100 chars) applied to both endpoints. Live-tested: whitespace-only and 150-char names now both return a clean 400.

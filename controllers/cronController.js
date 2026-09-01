@@ -3,6 +3,7 @@ const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const { WITHDRAWAL_FEE_FLAT } = require('../config/fees');
 const { refundFailedDebit } = require('./paymentController');
+const logger = require('../utils/logger');
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 
@@ -29,7 +30,7 @@ const reservePayout = async (vaultId, userId, balance, reference) => {
     return true;
   } catch (err) {
     await client.query('ROLLBACK');
-    console.error('Reserve Payout Error:', err);
+    logger.error({ err }, 'Reserve Payout Error');
     return false;
   } finally {
     client.release();
@@ -139,7 +140,7 @@ const processVaultPayouts = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Process Vault Payouts Error:', error);
+    req.log.error({ err: error }, 'Process Vault Payouts Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
