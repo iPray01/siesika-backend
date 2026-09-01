@@ -1,11 +1,7 @@
 const db = require('../config/db');
 const paystack = require('../utils/paystack');
-
-const clampInt = (value, { min, max, fallback }) => {
-  const n = parseInt(value, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, n));
-};
+const logger = require('../utils/logger');
+const { clampInt } = require('../utils/validators');
 
 /**
  * List users pending admin approval
@@ -22,7 +18,7 @@ const listPendingUsers = async (req, res) => {
 
     return res.status(200).json({ success: true, data: result.rows });
   } catch (error) {
-    console.error('List Pending Users Error:', error);
+    req.log.error({ err: error }, 'List Pending Users Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -53,7 +49,7 @@ const approveUser = async (req, res) => {
       data: result.rows[0],
     });
   } catch (error) {
-    console.error('Approve User Error:', error);
+    req.log.error({ err: error }, 'Approve User Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -99,7 +95,7 @@ const getPlatformMetrics = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Get Platform Metrics Error:', error);
+    req.log.error({ err: error }, 'Get Platform Metrics Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -156,7 +152,7 @@ const listUsers = async (req, res) => {
       pagination: { total: Number(countResult.rows[0].total), limit, offset },
     });
   } catch (error) {
-    console.error('List Users Error:', error);
+    req.log.error({ err: error }, 'List Users Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -198,7 +194,7 @@ const suspendUser = async (req, res) => {
       data: result.rows[0],
     });
   } catch (error) {
-    console.error('Suspend User Error:', error);
+    req.log.error({ err: error }, 'Suspend User Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -217,7 +213,7 @@ const fetchLiveGatewayStatus = async (tx) => {
     }
     return null; // internal_transfer never touches the gateway
   } catch (error) {
-    console.error('Fetch Live Gateway Status Error:', error);
+    logger.error({ err: error }, 'Fetch Live Gateway Status Error');
     return null;
   }
 };
@@ -260,7 +256,7 @@ const listFailedTransactions = async (req, res) => {
       pagination: { total: Number(countResult.rows[0].total), limit, offset },
     });
   } catch (error) {
-    console.error('List Failed Transactions Error:', error);
+    req.log.error({ err: error }, 'List Failed Transactions Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

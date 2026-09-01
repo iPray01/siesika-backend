@@ -14,6 +14,20 @@ const transactionRoutes = require('../routes/transactionRoutes');
 const transferRoutes = require('../routes/transferRoutes');
 const cronRoutes = require('../routes/cronRoutes');
 const { apiLimiter } = require('../middleware/rateLimiters');
+const requestLogger = require('../middleware/requestLogger');
+const logger = require('../utils/logger');
+
+// Production-safety check, run once per cold start. Lives here (not server.js) because
+// Vercel invokes this module directly as the serverless handler — server.js is only used
+// for local `npm run dev`/`npm start` and never runs in the actual deployment, so a check
+// placed there would never fire in production.
+if (process.env.NODE_ENV === 'production' && process.env.SMS_SANDBOX_MODE !== 'false') {
+  logger.warn(
+    'PRODUCTION SAFETY WARNING: NODE_ENV=production but SMS_SANDBOX_MODE is not "false". ' +
+    'Password-reset OTPs will be logged instead of sent via Arkesel — real users will not ' +
+    'receive them. Set SMS_SANDBOX_MODE=false (with a valid ARKESEL_API_KEY) to send real SMS.'
+  );
+}
 
 const app = express();
 
@@ -21,6 +35,10 @@ const app = express();
 // reflect the real client, not the proxy hop — used by rate limiting and by the
 // API reference page's cURL examples.
 app.set('trust proxy', 1);
+
+// First middleware, so every request gets a correlation id and is logged regardless of
+// what happens downstream (including requests helmet/CORS/the rate limiter reject).
+app.use(requestLogger);
 
 // contentSecurityPolicy is off because the /api/v1 reference page loads the Tailwind
 // CDN script and Google Fonts; every other helmet protection (X-Content-Type-Options,
@@ -246,7 +264,7 @@ app.get('/api/v1', (req, res) => {
           auth: 'Bearer Token',
           description: 'Withdraw from the vault to the caller’s registered MoMo wallet. A flat GH₵1.00 gateway fee is deducted from the payout; the requested amount is reserved from the vault balance immediately and refunded automatically if the gateway transfer fails.',
           body: { amount: 100 },
-          note: 'Requires admin approval (is_approved = true).',
+          note: 'Requires admin approval (is_approved = true). Optional Idempotency-Key header — a retried request with the same key returns the original result instead of withdrawing twice.',
         },
       ],
     },
@@ -260,7 +278,7 @@ app.get('/api/v1', (req, res) => {
           auth: 'Bearer Token',
           description: 'Initialize a MoMo deposit push prompt for the requested amount. A 1.95% gateway fee is added on top and charged to the caller; only the requested amount is credited to the vault once Paystack confirms the charge.',
           body: { amount: 100 },
-          note: 'Requires admin approval (is_approved = true) and an existing personal vault.',
+          note: 'Requires admin approval (is_approved = true) and an existing personal vault. Optional Idempotency-Key header — a retried request with the same key returns the original result instead of charging twice.',
         },
         {
           method: 'POST',
@@ -281,6 +299,7 @@ app.get('/api/v1', (req, res) => {
           auth: 'Bearer Token',
           description: 'List the caller’s deposits, withdrawals, and transfers, most recent first.',
           body: null,
+          note: 'Optional query params: limit (max 100, default 50), offset.',
         },
       ],
     },
@@ -347,7 +366,7 @@ app.get('/api/v1', (req, res) => {
           auth: 'Bearer Token',
           description: 'Move balance from the caller’s Personal Susu vault into a Group Syndicate they actively belong to. Atomic, zero gateway fee, settles instantly — no external MoMo call is ever made.',
           body: { group_vault_id: '00000000-0000-0000-0000-000000000000', amount: 50 },
-          note: 'Requires admin approval (is_approved = true). Replace group_vault_id with a real group id you actively belong to.',
+          note: 'Requires admin approval (is_approved = true). Replace group_vault_id with a real group id you actively belong to. Optional Idempotency-Key header — a retried request with the same key returns the original result instead of transferring twice.',
         },
         {
           method: 'GET',
@@ -658,8 +677,10 @@ app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') {
     return res.status(413).json({ success: false, message: 'Request body too large.' });
   }
-  console.error('Unhandled Error:', err);
-  return res.status(500).json({ success: false, message: 'Internal server error.' });
+  req.log.error({ err }, 'Unhandled error');
+  // request_id lets a user/support report "500, request_id: xyz" and it's directly
+  // greppable in the structured logs — see middleware/requestLogger.js.
+  return res.status(500).json({ success: false, message: 'Internal server error.', request_id: req.id });
 });
 
 module.exports = app;

@@ -2,9 +2,26 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const { DEPOSIT_FEE_PERCENT, WITHDRAWAL_FEE_FLAT } = require('../config/fees');
-const { isValidAmount, MAX_TRANSACTION_AMOUNT } = require('../utils/validators');
+const { isValidAmount, MAX_TRANSACTION_AMOUNT, clampInt } = require('../utils/validators');
+const { readIdempotencyKey, findByIdempotencyKey, isIdempotencyConflict } = require('../utils/idempotency');
+const logger = require('../utils/logger');
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
+
+const replayResponse = (tx) => ({
+  success: true,
+  message: 'Duplicate request — returning the original result for this Idempotency-Key.',
+  replayed: true,
+  data: {
+    id: tx.id,
+    reference: tx.gateway_reference,
+    amount: tx.amount,
+    gateway_fee: tx.gateway_fee,
+    status: tx.status,
+    failure_reason: tx.failure_reason,
+    created_at: tx.created_at,
+  },
+});
 
 /**
  * Initialize a MoMo deposit into the caller's Personal Susu vault
@@ -19,6 +36,17 @@ const initializeDeposit = async (req, res) => {
       return res.status(400).json({ success: false, message: `A deposit amount between 0 and ${MAX_TRANSACTION_AMOUNT} is required.` });
     }
     const requestedAmount = round2(amount);
+
+    const { key: idempotencyKey, error: idempotencyError } = readIdempotencyKey(req);
+    if (idempotencyError) {
+      return res.status(400).json({ success: false, message: idempotencyError });
+    }
+    if (idempotencyKey) {
+      const existing = await findByIdempotencyKey(userId, idempotencyKey);
+      if (existing.rows.length > 0) {
+        return res.status(200).json(replayResponse(existing.rows[0]));
+      }
+    }
 
     const vaultResult = await db.query(
       `SELECT id FROM vaults WHERE created_by = $1 AND v_type = 'personal'`,
@@ -58,11 +86,23 @@ const initializeDeposit = async (req, res) => {
       });
     }
 
-    await db.query(
-      `INSERT INTO transactions (user_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference)
-       VALUES ($1, $2, $3, $4, 'momo_deposit', 'pending', $5)`,
-      [userId, vaultId, requestedAmount, gatewayFee, reference]
-    );
+    try {
+      await db.query(
+        `INSERT INTO transactions (user_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, idempotency_key)
+         VALUES ($1, $2, $3, $4, 'momo_deposit', 'pending', $5, $6)`,
+        [userId, vaultId, requestedAmount, gatewayFee, reference, idempotencyKey]
+      );
+    } catch (insertError) {
+      if (isIdempotencyConflict(insertError)) {
+        // Lost a race against a concurrent request carrying the same key — the Paystack
+        // charge above already fired for real, which is an accepted cost of the race
+        // (rare, and the charge itself is what the client asked for); what matters is
+        // this response reflects the request that actually won and got persisted.
+        const existing = await findByIdempotencyKey(userId, idempotencyKey);
+        return res.status(200).json(replayResponse(existing.rows[0]));
+      }
+      throw insertError;
+    }
 
     return res.status(200).json({
       success: true,
@@ -77,7 +117,7 @@ const initializeDeposit = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Initialize Deposit Error:', error);
+    req.log.error({ err: error }, 'Initialize Deposit Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -103,6 +143,17 @@ const withdraw = async (req, res) => {
       });
     }
 
+    const { key: idempotencyKey, error: idempotencyError } = readIdempotencyKey(req);
+    if (idempotencyError) {
+      return res.status(400).json({ success: false, message: idempotencyError });
+    }
+    if (idempotencyKey) {
+      const existing = await findByIdempotencyKey(userId, idempotencyKey);
+      if (existing.rows.length > 0) {
+        return res.status(200).json(replayResponse(existing.rows[0]));
+      }
+    }
+
     const userResult = await db.query(
       `SELECT full_name, phone_number, momo_network FROM users WHERE id = $1`,
       [userId]
@@ -111,6 +162,7 @@ const withdraw = async (req, res) => {
 
     const reference = `WD-${crypto.randomUUID()}`;
     let vaultId;
+    let idempotencyReplay = null;
 
     const client = await db.pool.connect();
     try {
@@ -144,18 +196,36 @@ const withdraw = async (req, res) => {
         [requestedAmount, vaultId, userId]
       );
 
-      await client.query(
-        `INSERT INTO transactions (user_id, source_vault_id, amount, gateway_fee, tx_type, status, gateway_reference)
-         VALUES ($1, $2, $3, $4, 'momo_withdrawal', 'pending', $5)`,
-        [userId, vaultId, requestedAmount, WITHDRAWAL_FEE_FLAT, reference]
-      );
+      try {
+        await client.query(
+          `INSERT INTO transactions (user_id, source_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, idempotency_key)
+           VALUES ($1, $2, $3, $4, 'momo_withdrawal', 'pending', $5, $6)`,
+          [userId, vaultId, requestedAmount, WITHDRAWAL_FEE_FLAT, reference, idempotencyKey]
+        );
+      } catch (insertError) {
+        if (isIdempotencyConflict(insertError)) {
+          // Lost a race against a concurrent request with the same key — undo the balance
+          // reservation this attempt made and defer to whichever request actually persisted.
+          await client.query('ROLLBACK');
+          const existing = await findByIdempotencyKey(userId, idempotencyKey);
+          idempotencyReplay = existing.rows[0];
+        } else {
+          throw insertError;
+        }
+      }
 
-      await client.query('COMMIT');
+      if (!idempotencyReplay) {
+        await client.query('COMMIT');
+      }
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     } finally {
       client.release();
+    }
+
+    if (idempotencyReplay) {
+      return res.status(200).json(replayResponse(idempotencyReplay));
     }
 
     // Balance is now reserved for this payout. From here, any gateway failure must refund it.
@@ -205,7 +275,7 @@ const withdraw = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Withdraw Error:', error);
+    req.log.error({ err: error }, 'Withdraw Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -226,7 +296,7 @@ const refundFailedDebit = async (reference, amount, vaultId, userId, reason) => 
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
-    console.error('Refund Failed Withdrawal Error:', err);
+    logger.error({ err }, 'Refund Failed Withdrawal Error');
   } finally {
     client.release();
   }
@@ -358,7 +428,7 @@ const paystackWebhook = async (req, res) => {
 
     return res.status(200).json({ received: true });
   } catch (error) {
-    console.error('Paystack Webhook Error:', error);
+    req.log.error({ err: error }, 'Paystack Webhook Error');
     // Non-200 so Paystack retries delivery once the underlying issue is fixed.
     return res.status(500).json({ received: false });
   }
@@ -371,16 +441,27 @@ const paystackWebhook = async (req, res) => {
 const listTransactions = async (req, res) => {
   try {
     const userId = req.user.id;
+    const limit = clampInt(req.query.limit, { min: 1, max: 100, fallback: 50 });
+    const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+
     const result = await db.query(
       `SELECT id, source_vault_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, failure_reason, created_at
        FROM transactions
        WHERE user_id = $1
-       ORDER BY created_at DESC`,
-      [userId]
+       ORDER BY created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [userId, limit, offset]
     );
-    return res.status(200).json({ success: true, data: result.rows });
+
+    const countResult = await db.query(`SELECT COUNT(*) AS total FROM transactions WHERE user_id = $1`, [userId]);
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows,
+      pagination: { total: Number(countResult.rows[0].total), limit, offset },
+    });
   } catch (error) {
-    console.error('List Transactions Error:', error);
+    req.log.error({ err: error }, 'List Transactions Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

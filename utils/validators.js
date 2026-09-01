@@ -14,6 +14,16 @@ const isValidMomoNetwork = (network) =>
 
 const isValidPassword = (password) => typeof password === 'string' && password.length >= MIN_PASSWORD_LENGTH;
 
+const MAX_FULL_NAME_LENGTH = 100; // matches users.full_name VARCHAR(100)
+
+const isValidFullName = (name) =>
+  typeof name === 'string' && name.trim().length > 0 && name.trim().length <= MAX_FULL_NAME_LENGTH;
+
+const MAX_IDEMPOTENCY_KEY_LENGTH = 100; // matches transactions.idempotency_key VARCHAR(100)
+
+const isValidIdempotencyKey = (key) =>
+  typeof key === 'string' && key.trim().length > 0 && key.trim().length <= MAX_IDEMPOTENCY_KEY_LENGTH;
+
 // Rejects NaN, Infinity, non-finite strings ("Infinity", "1e999"), negative/zero, and anything above the cap —
 // Number.isFinite (unlike the global isNaN) correctly rejects Infinity, which Number("Infinity") produces.
 const isValidAmount = (amount, { max = MAX_TRANSACTION_AMOUNT } = {}) => {
@@ -36,15 +46,29 @@ const isFutureDate = (dateString) => {
   return date.getTime() > todayMidnight.getTime();
 };
 
+// Shared pagination helper — parses a query-string int, falling back and clamping to
+// [min, max] for anything missing/non-numeric/out of range. Originally lived only in
+// adminController.js; factored out here once listTransactions needed the same behavior.
+const clampInt = (value, { min, max, fallback }) => {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
+
 module.exports = {
   ALLOWED_MOMO_NETWORKS,
   MIN_PASSWORD_LENGTH,
   MAX_TRANSACTION_AMOUNT,
   MAX_TITLE_LENGTH,
+  MAX_FULL_NAME_LENGTH,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   isValidPhoneNumber,
   isValidMomoNetwork,
   isValidPassword,
   isValidAmount,
   isValidTitle,
+  isValidFullName,
+  isValidIdempotencyKey,
   isFutureDate,
+  clampInt,
 };

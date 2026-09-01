@@ -1,5 +1,13 @@
 const db = require('../config/db');
 const { isValidAmount, MAX_TRANSACTION_AMOUNT } = require('../utils/validators');
+const { readIdempotencyKey, findByIdempotencyKey, isIdempotencyConflict } = require('../utils/idempotency');
+
+const replayResponse = (tx) => ({
+  success: true,
+  message: 'Duplicate request — returning the original result for this Idempotency-Key.',
+  replayed: true,
+  data: { id: tx.id, amount: tx.amount, created_at: tx.created_at },
+});
 
 /**
  * Move balance from the caller's Personal Susu vault into a Group Syndicate they
@@ -18,6 +26,17 @@ const internalTransfer = async (req, res) => {
       return res.status(400).json({ success: false, message: `A transfer amount between 0 and ${MAX_TRANSACTION_AMOUNT} is required.` });
     }
     const transferAmount = Math.round(Number(amount) * 100) / 100;
+
+    const { key: idempotencyKey, error: idempotencyError } = readIdempotencyKey(req);
+    if (idempotencyError) {
+      return res.status(400).json({ success: false, message: idempotencyError });
+    }
+    if (idempotencyKey) {
+      const existing = await findByIdempotencyKey(userId, idempotencyKey);
+      if (existing.rows.length > 0) {
+        return res.status(200).json(replayResponse(existing.rows[0]));
+      }
+    }
 
     const client = await db.pool.connect();
     try {
@@ -69,12 +88,24 @@ const internalTransfer = async (req, res) => {
         [transferAmount, destination.vault_id, userId]
       );
 
-      const txResult = await client.query(
-        `INSERT INTO transactions (user_id, source_vault_id, destination_vault_id, amount, gateway_fee, tx_type, status)
-         VALUES ($1, $2, $3, $4, 0, 'internal_transfer', 'success')
-         RETURNING id, amount, created_at`,
-        [userId, source.vault_id, destination.vault_id, transferAmount]
-      );
+      let txResult;
+      try {
+        txResult = await client.query(
+          `INSERT INTO transactions (user_id, source_vault_id, destination_vault_id, amount, gateway_fee, tx_type, status, idempotency_key)
+           VALUES ($1, $2, $3, $4, 0, 'internal_transfer', 'success', $5)
+           RETURNING id, amount, created_at`,
+          [userId, source.vault_id, destination.vault_id, transferAmount, idempotencyKey]
+        );
+      } catch (insertError) {
+        if (isIdempotencyConflict(insertError)) {
+          // Lost a race against a concurrent request with the same key — undo both balance
+          // moves this attempt made and defer to whichever request actually persisted.
+          await client.query('ROLLBACK');
+          const existing = await findByIdempotencyKey(userId, idempotencyKey);
+          return res.status(200).json(replayResponse(existing.rows[0]));
+        }
+        throw insertError;
+      }
 
       await client.query('COMMIT');
 
@@ -90,7 +121,7 @@ const internalTransfer = async (req, res) => {
       client.release();
     }
   } catch (error) {
-    console.error('Internal Transfer Error:', error);
+    req.log.error({ err: error }, 'Internal Transfer Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };

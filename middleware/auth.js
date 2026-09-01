@@ -16,7 +16,7 @@ const verifyToken = async (req, res, next) => {
 
     // Verify user exists and check suspension status
     const result = await db.query(
-      'SELECT id, phone_number, sys_role, is_suspended, is_approved FROM users WHERE id = $1',
+      'SELECT id, phone_number, sys_role, is_suspended, is_approved, token_version FROM users WHERE id = $1',
       [decoded.userId]
     );
 
@@ -25,10 +25,19 @@ const verifyToken = async (req, res, next) => {
     }
 
     const user = result.rows[0];
+
+    // A password reset bumps token_version, instantly invalidating every token issued
+    // before it — otherwise a stolen token would keep working for its full lifetime
+    // even after the compromised password is changed.
+    if (decoded.tokenVersion !== user.token_version) {
+      return res.status(401).json({ success: false, message: 'Session invalidated. Please log in again.' });
+    }
+
     if (user.is_suspended) {
       return res.status(403).json({ success: false, message: 'Account is suspended. Contact support.' });
     }
 
+    delete user.token_version; // internal only — never leak it onto req.user consumers/responses
     req.user = user; // Attach user to request payload
     next();
   } catch (error) {
