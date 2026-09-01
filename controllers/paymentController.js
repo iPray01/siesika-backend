@@ -58,7 +58,7 @@ const initializeDeposit = async (req, res) => {
     const vaultId = vaultResult.rows[0].id;
 
     const userResult = await db.query(
-      `SELECT phone_number, momo_network FROM users WHERE id = $1`,
+      `SELECT phone_number, momo_network, email FROM users WHERE id = $1`,
       [userId]
     );
     const user = userResult.rows[0];
@@ -66,9 +66,10 @@ const initializeDeposit = async (req, res) => {
     const gatewayFee = round2(requestedAmount * DEPOSIT_FEE_PERCENT);
     const totalCharge = round2(requestedAmount + gatewayFee);
     const reference = `DEP-${crypto.randomUUID()}`;
-    // Paystack requires an email on every charge; registration only collects a phone number,
-    // so a placeholder is synthesized here. Users never see or provide this address.
-    const email = `${user.phone_number}@siesika.app`;
+    // Paystack requires an email on every charge. Accounts registered before email
+    // collection was added (or via an admin-created account) may still not have one, so
+    // fall back to the same synthesized placeholder used since Sprint 02.
+    const email = user.email || `${user.phone_number}@siesika.app`;
 
     const chargeResponse = await paystack.chargeMomo({
       email,

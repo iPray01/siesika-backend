@@ -3,6 +3,8 @@ const express = require('express');
 const router = express.Router();
 const {
   register,
+  verifyRegistrationOtp,
+  resendRegistrationOtp,
   login,
   forgotPassword,
   resetPassword,
@@ -14,6 +16,8 @@ const { authLimiter } = require('../middleware/rateLimiters');
 // --- Public Authentication Routes ---
 // authLimiter: brute-force / credential-stuffing / OTP-guessing defense.
 router.post('/register', authLimiter, register);
+router.post('/verify-registration-otp', authLimiter, verifyRegistrationOtp);
+router.post('/register/resend-otp', authLimiter, resendRegistrationOtp);
 router.post('/login', authLimiter, login);
 router.post('/forgot-password', authLimiter, forgotPassword);
 router.post('/reset-password', authLimiter, resetPassword);

@@ -1,7 +1,7 @@
 const request = require('supertest');
 const app = require('../../api/index');
 const db = require('../../config/db');
-const { uniquePhone, cleanupUser, clearAuthRateLimit } = require('../helpers/testUtils');
+const { uniquePhone, uniqueUsername, uniqueEmail, cleanupUser, clearAuthRateLimit } = require('../helpers/testUtils');
 
 // internalTransfer is the only money-moving endpoint that never calls Paystack (the
 // whole operation is one atomic Postgres transaction), which makes it the cleanest place
@@ -18,7 +18,7 @@ describe('Idempotency-Key on POST /transfers/internal (integration, real local P
 
     const reg = await request(app)
       .post('/api/v1/auth/register')
-      .send({ full_name: 'Idem Tester', phone_number: phone, momo_network: 'MTN', password });
+      .send({ full_name: 'Idem Tester', username: uniqueUsername(), email: uniqueEmail(), phone_number: phone, momo_network: 'MTN', password });
     token = reg.body.data.token;
 
     await db.query('UPDATE users SET is_approved = true WHERE phone_number = $1', [phone]);

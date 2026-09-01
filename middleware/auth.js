@@ -26,9 +26,10 @@ const verifyToken = async (req, res, next) => {
 
     const user = result.rows[0];
 
-    // A password reset bumps token_version, instantly invalidating every token issued
-    // before it — otherwise a stolen token would keep working for its full lifetime
-    // even after the compromised password is changed.
+    // token_version is bumped on every password reset AND every successful login (single
+    // active session — see authController.login), instantly invalidating every token
+    // issued before it. Otherwise a stolen token would keep working for its full lifetime
+    // even after the compromised password is changed, or after a login from elsewhere.
     if (decoded.tokenVersion !== user.token_version) {
       return res.status(401).json({ success: false, message: 'Session invalidated. Please log in again.' });
     }

@@ -82,7 +82,7 @@ Cuts across sprints, so it's documented once here rather than duplicated per spr
 | Constant-time webhook signature comparison (`crypto.timingSafeEqual`) | `utils/paystack.js` | A plain `===` string comparison leaks how many leading bytes matched via response timing, letting an attacker recover a valid Paystack signature byte-by-byte. |
 | Input validation: phone format, MoMo network allowlist, password ≥ 8 chars, amount bounds | `utils/validators.js`, used in `authController`, `vaultController`, `paymentController` | Malformed/malicious input reaching the DB or Paystack. Amount validation specifically uses `Number.isFinite`, not `isNaN` — `isNaN(Infinity)` is `false`, so the old check let `"Infinity"` through as a valid amount. |
 | Reused (constant) DB-level user role/status lookup on every request, not the JWT's stale claims | `middleware/auth.js` (pre-existing, Sprint 01) | A demoted/suspended user's still-valid-looking JWT can't retain old privileges — every request re-checks `sys_role`/`is_suspended`/`is_approved` from the database. |
-| JWT `token_version` claim, bumped on password reset | `users.token_version`, `authController.js`, `middleware/auth.js` | A token issued before a password reset (e.g. one an attacker obtained via a compromised password) staying valid for its full 7-day life even after the password changes — resetting a password now actually revokes every session that predates it. |
+| JWT `token_version` claim, bumped on password reset **and on every login** (single active session) | `users.token_version`, `authController.js`, `middleware/auth.js` | A token issued before a password reset (e.g. one an attacker obtained via a compromised password) staying valid for its full 7-day life even after the password changes — resetting a password now actually revokes every session that predates it. Bumping it on every login, not just reset, means logging in from a new device automatically invalidates every token from a previous one — a stolen/leftover token from one place stops working the moment the account is used from another. |
 | Idempotency-Key support on money-moving endpoints | `utils/idempotency.js`, deposit/withdraw/internal-transfer controllers | Duplicate execution from a client retry after a network timeout (a normal MoMo/mobile-network failure mode) — without it, a retried request would double-charge, double-withdraw, or double-transfer. Enforced at the DB level via a partial unique index, not just app logic, so a genuine race between two identical-key requests can't both succeed. |
 
 **Known accepted risk, not fixed:** registration and login both reveal whether a phone number is already registered (409 on register, and account-suspended detail post-password-check on login) — standard UX tradeoff for most consumer apps, not hardened further here.
@@ -98,6 +98,7 @@ Cuts across sprints, so it's documented once here rather than duplicated per spr
 - Production `DATABASE_URL` should use Neon's **pooled** connection string (the `-pooler` hostname — see `.env.example`), which multiplexes many client connections onto a small number of real Postgres backends via PgBouncer on Neon's own infrastructure. This is Neon's own documented recommendation for serverless deployments using a standard driver, not a workaround.
 - Local dev is completely unaffected either way — plain Postgres, no pooler needed, `max: 10`.
 - The ~15 lines of dead commented-out duplicate pool config were removed from the file.
+- For any non-local `DATABASE_URL`, the pool sets `family: 4, autoSelectFamily: false`. Node's `autoSelectFamily` (Happy Eyeballs, default since Node 20) races a parallel IPv6 connection attempt alongside IPv4 when connecting by hostname; in a network where the IPv6 path is unreachable, that race is one source of `AggregateError` connection failures even though a plain IPv4-only connect succeeds. This removes that specific failure mode — it is not a claim that every possible connectivity issue between the `pg` driver and a remote host is solved by it.
 
 If a genuine need for `@neondatabase/serverless` arises later (e.g. deploying to the Edge runtime, where raw TCP/WebSocket connections aren't available at all), it should come with an explicit local-dev story (a documented proxy setup), not a silent swap.
 
@@ -109,17 +110,21 @@ Full spec: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_01_FOUNDATION_AUTH.md`
 
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
-| POST | `/api/v1/auth/register` | Public | Register a new user (starts `is_approved = false`) |
-| POST | `/api/v1/auth/login` | Public | Validate credentials, return JWT |
+| POST | `/api/v1/auth/register` | Public | Register a new user (starts `is_approved = false`, `phone_verified = false`); requires `username`/`email` alongside the existing fields |
+| POST | `/api/v1/auth/verify-registration-otp` | Public | Confirm the OTP sent at registration, sets `phone_verified = true` |
+| POST | `/api/v1/auth/register/resend-otp` | Public | Issue a fresh registration OTP for an unverified account |
+| POST | `/api/v1/auth/login` | Public | Validate credentials, return JWT (403 if `phone_verified = false`). Single active session — invalidates any token from a previous login. |
 | POST | `/api/v1/auth/forgot-password` | Public | Generate OTP, send via Arkesel (or sandbox log) |
 | POST | `/api/v1/auth/reset-password` | Public | Validate OTP, set new password |
 | POST | `/api/v1/auth/logout` | Bearer token | Stateless logout acknowledgement |
 | GET | `/api/v1/users/me` | Bearer token | Fetch own profile |
-| PUT | `/api/v1/users/me` | Bearer token | Update own profile |
+| PUT | `/api/v1/users/me` | Bearer token | Update own profile (including `username`/`email`) |
 | GET | `/api/v1/admin/users/pending` | Super Admin | List users awaiting approval |
 | PATCH | `/api/v1/admin/users/:id/approve` | Super Admin | Approve a user to unlock transacting |
 
 The last two admin endpoints are a deliberate, minimal exception pulled forward from Sprint 05 — see the note in `SPRINT_01_FOUNDATION_AUTH.md`.
+
+**Registration OTP / `username` / `email`:** full writeup, including the schema change and how it was verified in this environment, is in `SPRINT_01_FOUNDATION_AUTH.md`'s "Registration OTP, `username`, and `email`" section.
 
 ### API reference page & sandbox
 `GET /api/v1` renders a live reference page — the only source of endpoint docs; it is regenerated from a `sections` array in `api/index.js`, not hand-written markup. Each endpoint has three tabs:
@@ -237,7 +242,8 @@ middleware/rateLimiters.js authLimiter, apiLimiter
 middleware/pgRateLimitStore.js Postgres-backed Store for express-rate-limit
 middleware/requestLogger.js Per-request structured logging (pino-http)
 utils/paystack.js          Paystack charge/transfer/webhook-signature helpers
-utils/validators.js        Shared input validation (phone, MoMo network, password, amount, pagination)
+utils/validators.js        Shared input validation (phone, MoMo network, password, amount, pagination, username, email, OTP)
+utils/sms.js               Shared Arkesel SMS dispatch (sandbox-mode aware), used by password-reset and registration OTP
 utils/logger.js            Shared pino logger instance
 sprints/                    Sprint specs — source of truth for scope
 tests/                      Jest + Supertest — see tests/README.md
@@ -261,6 +267,8 @@ A system-wide review after Sprint 05 (all V1.1 sprints implemented) surfaced ite
 - ~~`GET /transactions` (a user's own history) had no pagination~~, unlike the admin listings added in Sprint 05. Fixed — same `limit`/`offset`/`clampInt` pattern (now factored into `utils/validators.js` so both share one implementation instead of two copies). 4 new tests, including that an out-of-range `limit` is clamped rather than rejected.
 - ~~[Critical, found post-deploy] The first real Vercel deployment crashed on every request~~ (`TypeError: prevLogger.child is not a function`, process exit 1) — caused by pino's `transport` option, which doesn't survive being bundled (Vercel bundles with Rolldown). Fixed — logger always emits plain JSON, pretty-printing moved to an external `pino-pretty` CLI pipe used only in the local `dev` script, never `require()`'d by server code. Verified directly against the exact failure mode under both `NODE_ENV=production` and unset.
 - ~~[Critical, found investigating the above] The Postgres-backed rate limiter had no fail-open behavior~~ — since it runs globally before every route, a DB hiccup there 500'd the *entire* API, including fully static routes that touch no database. Fixed — every `PgRateLimitStore` method catches its own errors; `increment()` fails open (allows the request, logs loudly) instead of failing closed. Verified live: a request that previously 500'd during a DB outage now returns 200. Full writeup of both of the above in `SPRINT_01_FOUNDATION_AUTH.md`'s "Critical Bug Fix" notes.
+- ~~Accounts could be logged in from more than one place at once.~~ Fixed — `login` now bumps `users.token_version` on every successful login (not just password reset), and `verifyToken` already rejects any token whose version doesn't match — so a new login anywhere automatically invalidates every token issued by a previous one. Live-tested: login → token works → login again → the first token now returns 401 "Session invalidated," the second keeps working. See `SPRINT_01_FOUNDATION_AUTH.md`.
+- ~~Local dev Postgres had drifted out of sync with `db/init.sql`~~ (missing `username`, `email`, `phone_verified`, `registration_otp*`, `idempotency_key`, `failure_reason`, `rate_limit_windows`) — a different database from the Neon `siesika-staging` instance migrated earlier, so it never received those columns, surfacing as a real `column "username" does not exist` 500 on register. Fixed — same additive migration applied to local. See `SPRINT_01_FOUNDATION_AUTH.md`.
 
 **Open:**
 1. **Test coverage is a foundation, not exhaustive** — Paystack-calling code paths (deposit charge, withdrawal transfer, cron bulk payout) are still only verified manually against Paystack's real test API, not automated. See `tests/README.md` "What's not covered."
