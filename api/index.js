@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
+const path = require('path');
 require('dotenv').config();
 
 const authRoutes = require('../routes/authRoutes');
@@ -53,6 +54,13 @@ const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
 // No CORS_ALLOWED_ORIGINS set: reflect the request origin (permissive, fine for local
 // dev). Set it in production to restrict cross-origin requests to your actual frontend(s).
 app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : true }));
+
+// Brand assets (favicon, header logo) for the /api/v1 reference page. Vercel also serves
+// `public/` automatically as static files outside the serverless function, but that never
+// applies to local `npm run dev`/`npm start` (server.js just calls app.listen on this same
+// app) — so this middleware is what actually makes the images load locally, and is a
+// harmless no-op duplicate of Vercel's own handling in production.
+app.use(express.static(path.join(__dirname, '../public')));
 
 app.use(express.json({
   limit: '20kb',
@@ -134,7 +142,7 @@ app.get('/api/v1', (req, res) => {
           method: 'POST',
           path: '/auth/register',
           auth: 'Public',
-          description: 'Register a new user. Account is created with is_approved = false and phone_verified = false — a 6-character OTP is sent by SMS (or logged in SMS_SANDBOX_MODE) and must be confirmed before login works.',
+          description: 'Register a new user. Account is created with is_approved = false and phone_verified = false — a 6-character OTP is sent by SMS (or logged, and returned as data.sandbox_otp, in SMS_SANDBOX_MODE) and must be confirmed before login works.',
           body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', phone_number: '0551234567', momo_network: 'MTN', password: 'SecurePass123' },
         },
         {
@@ -148,7 +156,7 @@ app.get('/api/v1', (req, res) => {
           method: 'POST',
           path: '/auth/register/resend-otp',
           auth: 'Public',
-          description: 'Issue a fresh registration OTP for an account that has not yet verified its phone.',
+          description: 'Issue a fresh registration OTP for an account that has not yet verified its phone. Returned as data.sandbox_otp in SMS_SANDBOX_MODE.',
           body: { phone_number: '0551234567' },
         },
         {
@@ -162,7 +170,7 @@ app.get('/api/v1', (req, res) => {
           method: 'POST',
           path: '/auth/forgot-password',
           auth: 'Public',
-          description: 'Generate a 6-character OTP and deliver it by SMS (or log it to console in SMS_SANDBOX_MODE).',
+          description: 'Generate a 6-character OTP and deliver it by SMS (or log it, and return it as data.sandbox_otp, in SMS_SANDBOX_MODE).',
           body: { phone_number: '0551234567' },
         },
         {
@@ -461,6 +469,14 @@ app.get('/api/v1', (req, res) => {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SieSika API Reference</title>
+    <meta name="description" content="Live API reference and request sandbox for the SieSika MoMo micro-savings platform.">
+    <link rel="icon" type="image/jpeg" href="${origin}/branding/app-icon.jpeg">
+    <link rel="apple-touch-icon" href="${origin}/branding/app-icon.jpeg">
+    <meta property="og:title" content="SieSika API Reference">
+    <meta property="og:description" content="Live API reference and request sandbox for the SieSika MoMo micro-savings platform.">
+    <meta property="og:image" content="${origin}/branding/logo.jpeg">
+    <meta property="og:type" content="website">
+    <meta name="twitter:card" content="summary_large_image">
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
@@ -487,8 +503,9 @@ app.get('/api/v1', (req, res) => {
   <body class="bg-brand-surface text-brand-primary antialiased min-h-screen flex flex-col">
     <!-- Header -->
     <header class="bg-brand-primary text-white border-b-2 border-brand-accent">
-      <div class="max-w-5xl mx-auto px-6 py-4 flex justify-between items-baseline">
-        <div class="flex items-baseline gap-3">
+      <div class="max-w-5xl mx-auto px-6 py-4 flex justify-between items-center">
+        <div class="flex items-center gap-3">
+          <img src="/branding/app-icon.jpeg" alt="SieSika" class="w-8 h-8 rounded-md">
           <span class="text-base font-semibold tracking-tight">SieSika</span>
           <span class="text-xs text-white/50 font-mono">by ArakNet Core</span>
         </div>

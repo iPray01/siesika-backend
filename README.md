@@ -40,7 +40,7 @@ See `.env.example` for the full list. Notable ones:
 - `DATABASE_URL` — Neon Postgres connection string.
 - `JWT_SECRET`, `JWT_EXPIRES_IN` — auth token signing.
 - `ARKESEL_API_KEY`, `ARKESEL_SENDER_ID` — OTP SMS delivery.
-- `SMS_SANDBOX_MODE` — defaults to `true`. While true, forgot-password OTPs are logged to the console instead of sent via Arkesel, so no SMS credits are burned in development. Set to `false` (and provide a real `ARKESEL_API_KEY`) to send live SMS. `api/index.js` logs a startup warning if `NODE_ENV=production` and this is still not `false`, so forgetting to flip it doesn't fail silently.
+- `SMS_SANDBOX_MODE` — defaults to `true`. While true, every OTP-issuing endpoint (`register`, `register/resend-otp`, `forgot-password`) logs the SMS instead of sending it via Arkesel, so no SMS credits are burned in development — and, since there's no real phone to receive it, the response body also includes `data.sandbox_otp` with the code so it can be tested directly (via curl, or the `/api/v1` sandbox page) without tailing server logs or querying the DB. `sandbox_otp` is never present once sandboxed mode is off. Set to `false` (and provide a real `ARKESEL_API_KEY`) to send live SMS. `api/index.js` logs a startup warning if `NODE_ENV=production` and this is still not `false`, so forgetting to flip it doesn't fail silently.
 - `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY` — deposit/withdrawal calls hit Paystack's real API directly (test-mode keys hit their test environment). There is no sandbox toggle for payments the way there is for SMS.
 - `CORS_ALLOWED_ORIGINS` — comma-separated frontend origins. Unset in dev (permissive); set explicitly before deploying to production.
 
@@ -136,6 +136,8 @@ A shared **Sandbox Bearer Token** field at the top of the page (persisted in the
 
 **Caveat when editing that inline script:** it is embedded inside a Node.js template literal in `api/index.js`. A literal `\n` (or a stray backtick / `${`) typed directly in the client-side script source gets consumed by Node's own template-literal parsing at render time instead of reaching the browser — this previously caused a silent `SyntaxError` that made every tab on the page inert. Write `\\n` in the source when the client script needs a literal newline escape.
 
+**Branding:** `public/branding/app-icon.jpeg` (square mark) is used as the favicon, `apple-touch-icon`, and the small header logo; `public/branding/logo.jpeg` (full lockup with wordmark) is used as the Open Graph / Twitter card preview image for link sharing. Served via `express.static` mounted on `app` in `api/index.js`, so it works identically locally (`npm run dev`) and on Vercel (which would otherwise serve `public/` automatically outside the serverless function, but never for local `node server.js`). Add new brand assets to `public/branding/` and reference them as `/branding/<file>`.
+
 ### Account gates
 - `is_suspended` — blocks login entirely (checked in `middleware/auth.js` and `authController.login`).
 - `is_approved` — defaults to `false` on registration; does **not** block login or profile access, but must gate any future financial/transacting route via the `requireApproved` middleware exported from `middleware/auth.js`. Lifted only by a Super Admin via the approve endpoint above.
@@ -230,6 +232,7 @@ The remaining items explicitly marked out-of-scope across the sprint specs are n
 ```
 api/index.js              Express app, route mounting, security middleware, root docs page
 server.js                 Local dev entrypoint (node/nodemon)
+public/branding/           Favicon and header logo images for the /api/v1 reference page
 config/db.js              Postgres pool
 config/fees.js            Deposit/withdrawal fee constants
 db/init.sql               Schema
