@@ -121,8 +121,30 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - Withdrawals reserve (deduct) the balance immediately in a DB transaction, then call Paystack; any gateway failure refunds the reservation automatically — live-tested against two different real Paystack failure responses.
 - One personal vault per user is enforced at the DB level (`idx_one_personal_vault_per_user`), not just in application code.
 
+## Implemented so far — Sprint 03 (Goal-Based Syndicates & Group Admin Gates)
+
+Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_03_SYNDICATES_GROUPS.md`
+
+### Endpoints
+
+| Method | Endpoint | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/v1/vaults/group` | Bearer token | Create a syndicate group; caller becomes its active owner |
+| GET | `/api/v1/vaults/group` | Bearer token | List every group the caller belongs to (any membership status) |
+| GET | `/api/v1/vaults/group/:id` | Group member | Dashboard: dynamic total target, dynamic pool balance, active members |
+| POST | `/api/v1/vaults/group/:id/join` | Bearer token | Request membership with an individual target — starts `pending` |
+| GET | `/api/v1/vaults/group/:id/members/pending` | Group admin | List pending membership requests |
+| PATCH | `/api/v1/vaults/group/:id/members/:userId/status` | Group admin | Approve (`active`) or reject a pending request |
+
+### Key implementation details
+- "Group Member"/"Group Admin" are **resource-scoped** checks (`middleware/group.js`), not the flat `sys_role` used elsewhere — an admin of one group has zero standing over any other group. Live-tested: cross-group admin action correctly 403s.
+- Group creation requires both `title` and a `maturity_date` strictly in the future — stricter than the personal vault, matching the sprint's business rule. No one-group-per-user limit (unlike the personal vault).
+- Total target and pool balance are **computed on every read** from `SUM(...) FILTER (WHERE status = 'active')` over `vault_members` — never stored, so a pending member's target is correctly excluded until approved. Live-verified totals updating the instant a join is approved.
+- Pending members can view the group dashboard (only *deposits*, out of scope this sprint, are restricted to active members) — they see their own `your_membership.status` so the client can render an awaiting-approval state.
+- Approve/reject only consumes a `pending` row (`UPDATE ... WHERE status = 'pending'`); re-approving an already-active member returns 404, not a silent success.
+
 ### Not yet built
-Everything from Sprint 03 onward (group syndicates, internal personal→group transfers, cron maturity payouts, full admin operations). Do not add routes for these ahead of their sprint.
+Everything from Sprint 04 onward (zero-fee personal→group internal transfers, cron maturity payouts, full admin operations). Do not add routes for these ahead of their sprint.
 
 ## Project structure
 
@@ -132,9 +154,10 @@ server.js                 Local dev entrypoint (node/nodemon)
 config/db.js              Postgres pool
 config/fees.js            Deposit/withdrawal fee constants
 db/init.sql               Schema
-controllers/               Route handlers (auth, admin, vault, payment)
-routes/                    Route definitions (auth, users, admin, vaults, payments, webhooks, transactions)
+controllers/               Route handlers (auth, admin, vault, payment, group)
+routes/                    Route definitions (auth, users, admin, vaults, groups, payments, webhooks, transactions)
 middleware/auth.js         verifyToken, requireSuperAdmin, requireApproved
+middleware/group.js        loadGroupVault, requireGroupMember, requireGroupAdmin
 middleware/rateLimiters.js authLimiter, apiLimiter
 utils/paystack.js          Paystack charge/transfer/webhook-signature helpers
 utils/validators.js        Shared input validation (phone, MoMo network, password, amount)
