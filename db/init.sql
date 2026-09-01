@@ -13,15 +13,20 @@ CREATE TYPE tx_status AS ENUM ('pending', 'success', 'failed');
 CREATE TABLE users (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     full_name VARCHAR(100) NOT NULL,
+    username VARCHAR(30) UNIQUE,
+    email VARCHAR(255) UNIQUE,
     phone_number VARCHAR(15) UNIQUE NOT NULL,
     momo_network VARCHAR(20) NOT NULL, -- MTN, VODAFONE, AIRTELTIGO
     password_hash VARCHAR(255) NOT NULL,
     sys_role platform_role NOT NULL DEFAULT 'user',
     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
     is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
     token_version INTEGER NOT NULL DEFAULT 1,
     reset_otp VARCHAR(6),
     reset_otp_expires TIMESTAMP WITH TIME ZONE,
+    registration_otp VARCHAR(6),
+    registration_otp_expires TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );

@@ -4,7 +4,7 @@
   "description": "SieSika by ArakNet Core Backend API",
   "main": "api/index.js",
   "scripts": {
-    "dev": "nodemon server.js",
+    "dev": "nodemon server.js | pino-pretty -c -t 'HH:MM:ss' -i pid,hostname",
     "start": "node server.js",
     "test": "LOG_LEVEL=silent jest --runInBand",
     "test:coverage": "LOG_LEVEL=silent jest --runInBand --coverage"

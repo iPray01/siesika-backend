@@ -7,9 +7,17 @@ const {
   isValidMomoNetwork,
   isValidPassword,
   isValidFullName,
+  isValidUsername,
+  isValidEmail,
   MIN_PASSWORD_LENGTH,
   MAX_FULL_NAME_LENGTH,
+  MAX_USERNAME_LENGTH,
+  MAX_EMAIL_LENGTH,
 } = require('../utils/validators');
+const { sendSms } = require('../utils/sms');
+
+const OTP_VALIDITY_MS = 15 * 60 * 1000; // 15 minutes, matches the existing password-reset OTP window
+const generateOtp = () => crypto.randomBytes(3).toString('hex').toUpperCase(); // 6-char alphanumeric, e.g. "7F3D9A"
 
 const signToken = (user) =>
   jwt.sign(
@@ -29,17 +37,25 @@ const DUMMY_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8gJ0v.YrHkMdF6fV5v2VvS3xY2s3Hy
  */
 const register = async (req, res) => {
   try {
-    const { full_name, phone_number, momo_network, password } = req.body;
+    const { full_name, username, email, phone_number, momo_network, password } = req.body;
 
-    if (!full_name || !phone_number || !momo_network || !password) {
+    if (!full_name || !username || !email || !phone_number || !momo_network || !password) {
       return res.status(400).json({
         success: false,
-        message: 'Full name, phone number, MoMo network, and password are required.'
+        message: 'Full name, username, email, phone number, MoMo network, and password are required.'
       });
     }
 
     if (!isValidFullName(full_name)) {
       return res.status(400).json({ success: false, message: `full_name must be non-empty and at most ${MAX_FULL_NAME_LENGTH} characters.` });
+    }
+
+    if (!isValidUsername(username)) {
+      return res.status(400).json({ success: false, message: `username must be ${3}-${MAX_USERNAME_LENGTH} characters: letters, numbers, and underscores only.` });
+    }
+
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ success: false, message: `Enter a valid email address (max ${MAX_EMAIL_LENGTH} characters).` });
     }
 
     if (!isValidPhoneNumber(phone_number)) {
@@ -54,42 +70,143 @@ const register = async (req, res) => {
       return res.status(400).json({ success: false, message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
 
+    const trimmedUsername = username.trim();
+    const trimmedEmail = email.trim().toLowerCase();
+    const trimmedPhone = phone_number.trim();
+
     const existingUser = await db.query(
-      'SELECT id FROM users WHERE phone_number = $1', 
-      [phone_number]
+      `SELECT phone_number, username, email FROM users
+       WHERE phone_number = $1 OR username = $2 OR email = $3`,
+      [trimmedPhone, trimmedUsername, trimmedEmail]
     );
 
     if (existingUser.rows.length > 0) {
-      return res.status(409).json({ 
-        success: false, 
-        message: 'Phone number is already registered.' 
-      });
+      const conflict = existingUser.rows[0];
+      let message = 'That account detail is already registered.';
+      if (conflict.phone_number === trimmedPhone) message = 'Phone number is already registered.';
+      else if (conflict.username === trimmedUsername) message = 'Username is already taken.';
+      else if (conflict.email === trimmedEmail) message = 'Email is already registered.';
+      return res.status(409).json({ success: false, message });
     }
 
     const salt = await bcrypt.genSalt(10);
     const password_hash = await bcrypt.hash(password, salt);
 
+    const otp = generateOtp();
+    const otpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
+
     const result = await db.query(
-      `INSERT INTO users (full_name, phone_number, momo_network, password_hash)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, token_version, created_at`,
-      [full_name.trim(), phone_number.trim(), momo_network.toUpperCase().trim(), password_hash]
+      `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires)
+       VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8)
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, token_version, created_at`,
+      [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt]
     );
 
     const newUser = result.rows[0];
     const token = signToken(newUser);
     delete newUser.token_version; // internal only — never leak it in the response body
 
+    const smsMessage = `Your SieSika verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
+    await sendSms(req.log, trimmedPhone, smsMessage);
+
     return res.status(201).json({
       success: true,
-      message: 'User registered successfully. Your account is pending admin approval before you can transact.',
+      message: 'Registered. Enter the verification code sent to your phone to activate your account.',
       data: {
         user: newUser,
         token,
       },
     });
   } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, message: 'That account detail is already registered.' });
+    }
     req.log.error({ err: error }, 'Registration Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Verify the OTP sent at registration, activating the account
+ * POST /api/v1/auth/verify-registration-otp
+ */
+const verifyRegistrationOtp = async (req, res) => {
+  try {
+    const { phone_number, otp } = req.body;
+
+    if (!phone_number || !otp) {
+      return res.status(400).json({ success: false, message: 'Phone number and OTP are required.' });
+    }
+
+    const result = await db.query(
+      `SELECT id, registration_otp_expires FROM users WHERE phone_number = $1 AND registration_otp = $2`,
+      [phone_number.trim(), otp.trim().toUpperCase()]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'Invalid or incorrect verification code.' });
+    }
+
+    const user = result.rows[0];
+    if (new Date() > new Date(user.registration_otp_expires)) {
+      return res.status(400).json({ success: false, message: 'Verification code has expired. Request a new one.' });
+    }
+
+    await db.query(
+      `UPDATE users
+       SET phone_verified = TRUE, registration_otp = NULL, registration_otp_expires = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [user.id]
+    );
+
+    return res.status(200).json({ success: true, message: 'Phone number verified. You can now log in.' });
+  } catch (error) {
+    req.log.error({ err: error }, 'Verify Registration OTP Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Resend the registration verification OTP (e.g. it expired or never arrived)
+ * POST /api/v1/auth/register/resend-otp
+ */
+const resendRegistrationOtp = async (req, res) => {
+  try {
+    const { phone_number } = req.body;
+
+    if (!phone_number) {
+      return res.status(400).json({ success: false, message: 'Phone number is required.' });
+    }
+
+    const trimmedPhone = phone_number.trim();
+    const result = await db.query(
+      `SELECT id, phone_verified FROM users WHERE phone_number = $1`,
+      [trimmedPhone]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Phone number not registered. Please register first.' });
+    }
+
+    const user = result.rows[0];
+    if (user.phone_verified) {
+      return res.status(400).json({ success: false, message: 'This account is already verified.' });
+    }
+
+    const otp = generateOtp();
+    const otpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
+
+    await db.query(
+      `UPDATE users SET registration_otp = $1, registration_otp_expires = $2 WHERE id = $3`,
+      [otp, otpExpiresAt, user.id]
+    );
+
+    const smsMessage = `Your SieSika verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
+    await sendSms(req.log, trimmedPhone, smsMessage);
+
+    return res.status(200).json({ success: true, message: 'Verification code resent.' });
+  } catch (error) {
+    req.log.error({ err: error }, 'Resend Registration OTP Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -110,7 +227,7 @@ const login = async (req, res) => {
     }
 
     const result = await db.query(
-      `SELECT id, full_name, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, token_version
+      `SELECT id, full_name, username, email, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, phone_verified, token_version
        FROM users
        WHERE phone_number = $1`,
       [phone_number.trim()]
@@ -127,14 +244,31 @@ const login = async (req, res) => {
       return res.status(401).json({ success: false, message: 'Invalid credentials.' });
     }
 
-    // Checked only after the password is confirmed correct — otherwise anyone who merely
-    // guesses a valid phone number learns the account is suspended without proving they own it.
+    // Both checked only after the password is confirmed correct — otherwise anyone who
+    // merely guesses a valid phone number learns account status without proving they own it.
     if (user.is_suspended) {
       return res.status(403).json({
         success: false,
         message: 'Account suspended. Please contact platform support.'
       });
     }
+
+    if (!user.phone_verified) {
+      return res.status(403).json({
+        success: false,
+        message: 'Phone number not verified. Enter the code sent at registration, or request a new one.'
+      });
+    }
+
+    // Single active session: bumping token_version here, not just on password reset,
+    // means a token issued by any *previous* login (this device or another) stops
+    // verifying the instant this one succeeds — verifyToken already rejects any token
+    // whose tokenVersion claim doesn't match the current DB value.
+    const versionResult = await db.query(
+      `UPDATE users SET token_version = token_version + 1 WHERE id = $1 RETURNING token_version`,
+      [user.id]
+    );
+    user.token_version = versionResult.rows[0].token_version;
 
     const token = signToken(user);
     delete user.password_hash;
@@ -161,7 +295,7 @@ const login = async (req, res) => {
 const getMe = async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, created_at, updated_at
+      `SELECT id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, created_at, updated_at
        FROM users
        WHERE id = $1`,
       [req.user.id]
@@ -187,18 +321,26 @@ const getMe = async (req, res) => {
  */
 const updateMe = async (req, res) => {
   try {
-    const { full_name, momo_network, phone_number } = req.body;
+    const { full_name, username, email, momo_network, phone_number } = req.body;
     const userId = req.user.id;
 
-    if (!full_name && !momo_network && !phone_number) {
+    if (!full_name && !username && !email && !momo_network && !phone_number) {
       return res.status(400).json({
         success: false,
-        message: 'Provide at least one field to update (full_name, momo_network, or phone_number).'
+        message: 'Provide at least one field to update (full_name, username, email, momo_network, or phone_number).'
       });
     }
 
     if (full_name && !isValidFullName(full_name)) {
       return res.status(400).json({ success: false, message: `full_name must be non-empty and at most ${MAX_FULL_NAME_LENGTH} characters.` });
+    }
+
+    if (username && !isValidUsername(username)) {
+      return res.status(400).json({ success: false, message: `username must be 3-${MAX_USERNAME_LENGTH} characters: letters, numbers, and underscores only.` });
+    }
+
+    if (email && !isValidEmail(email)) {
+      return res.status(400).json({ success: false, message: `Enter a valid email address (max ${MAX_EMAIL_LENGTH} characters).` });
     }
 
     if (phone_number && !isValidPhoneNumber(phone_number)) {
@@ -209,32 +351,46 @@ const updateMe = async (req, res) => {
       return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, VODAFONE, AIRTELTIGO.' });
     }
 
-    if (phone_number) {
+    const trimmedUsername = username ? username.trim() : null;
+    const trimmedEmail = email ? email.trim().toLowerCase() : null;
+    const trimmedPhone = phone_number ? phone_number.trim() : null;
+
+    if (trimmedUsername || trimmedEmail || trimmedPhone) {
       const existingUser = await db.query(
-        'SELECT id FROM users WHERE phone_number = $1 AND id != $2',
-        [phone_number.trim(), userId]
+        `SELECT phone_number, username, email FROM users
+         WHERE id != $1 AND (phone_number = $2 OR username = $3 OR email = $4)`,
+        [userId, trimmedPhone, trimmedUsername, trimmedEmail]
       );
 
       if (existingUser.rows.length > 0) {
-        return res.status(409).json({
-          success: false,
-          message: 'Phone number is already associated with another account.'
-        });
+        const conflict = existingUser.rows[0];
+        let message = 'That account detail is already associated with another account.';
+        if (trimmedPhone && conflict.phone_number === trimmedPhone) message = 'Phone number is already associated with another account.';
+        else if (trimmedUsername && conflict.username === trimmedUsername) message = 'Username is already taken.';
+        else if (trimmedEmail && conflict.email === trimmedEmail) message = 'Email is already associated with another account.';
+        return res.status(409).json({ success: false, message });
       }
     }
 
     const result = await db.query(
-      `UPDATE users 
+      `UPDATE users
        SET full_name = COALESCE($1, full_name),
-           momo_network = COALESCE($2, momo_network),
-           phone_number = COALESCE($3, phone_number),
+           username = COALESCE($2, username),
+           email = COALESCE($3, email),
+           momo_network = COALESCE($4, momo_network),
+           phone_number = COALESCE($5, phone_number),
+           -- Changing the phone number means the new one hasn't been proven yet — never
+           -- silently keep it marked verified for a number ownership was never shown for.
+           phone_verified = CASE WHEN $5::VARCHAR IS NOT NULL THEN FALSE ELSE phone_verified END,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $4
-       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, updated_at`,
+       WHERE id = $6
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, updated_at`,
       [
         full_name ? full_name.trim() : null,
+        trimmedUsername,
+        trimmedEmail,
         momo_network ? momo_network.toUpperCase().trim() : null,
-        phone_number ? phone_number.trim() : null,
+        trimmedPhone,
         userId
       ]
     );
@@ -276,9 +432,8 @@ const forgotPassword = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Phone number not registered.' });
     }
 
-    // Generate a 6-character alphanumeric OTP (e.g., "7F3D9A")
-    const otp = crypto.randomBytes(3).toString('hex').toUpperCase();
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15-minute validity window
+    const otp = generateOtp();
+    const expiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
 
     await db.query(
       'UPDATE users SET reset_otp = $1, reset_otp_expires = $2 WHERE phone_number = $3',
@@ -286,41 +441,11 @@ const forgotPassword = async (req, res) => {
     );
 
     const smsMessage = `Your SieSika password reset code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
+    await sendSms(req.log, formattedPhone, smsMessage);
 
-    // SMS_SANDBOX_MODE defaults to on so no Arkesel credits are burned until it's explicitly disabled.
-    const smsSandboxMode = process.env.SMS_SANDBOX_MODE !== 'false';
-
-    if (smsSandboxMode || !process.env.ARKESEL_API_KEY) {
-      req.log.info({ phone: formattedPhone, otp }, 'SMS sandbox: OTP not sent, logged instead');
-    } else {
-      // Live dispatch via Arkesel SMS API v2
-      try {
-        const arkeselResponse = await fetch('https://sms.arkesel.com/api/v2/sms/send', {
-          method: 'POST',
-          headers: {
-            'api-key': process.env.ARKESEL_API_KEY,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            sender: process.env.ARKESEL_SENDER_ID || 'SieSika',
-            message: smsMessage,
-            recipients: [formattedPhone]
-          })
-        });
-
-        const arkeselData = await arkeselResponse.json();
-
-        if (!arkeselResponse.ok || arkeselData.status === 'error') {
-          req.log.error({ err: arkeselData }, 'Arkesel SMS Gateway Error');
-        }
-      } catch (smsError) {
-        req.log.error({ err: smsError }, 'Failed to trigger Arkesel SMS network request');
-      }
-    }
-
-    return res.status(200).json({ 
-      success: true, 
-      message: 'Password reset OTP sent successfully.' 
+    return res.status(200).json({
+      success: true,
+      message: 'Password reset OTP sent successfully.'
     });
   } catch (error) {
     req.log.error({ err: error }, 'Forgot Password Error');
@@ -397,6 +522,8 @@ const logout = (req, res) => {
 
 module.exports = {
   register,
+  verifyRegistrationOtp,
+  resendRegistrationOtp,
   login,
   getMe,
   updateMe,
