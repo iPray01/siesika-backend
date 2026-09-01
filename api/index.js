@@ -86,9 +86,10 @@ app.get('/api/v1', (req, res) => {
     'Group Member': 'text-brand-primary',
     'Group Admin': 'text-brand-accent',
     'Vercel Cron Secret': 'text-brand-accent',
+    'Admin Staff': 'text-brand-accent',
   };
 
-  const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin'];
+  const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin', 'Admin Staff'];
 
   const buildCurl = (ep) => {
     const lines = [`curl -X ${ep.method} '${origin}/api/v1${ep.path}'`];
@@ -170,7 +171,7 @@ app.get('/api/v1', (req, res) => {
     },
     {
       title: 'Admin',
-      note: 'Super Admin only. Minimal approval gate shipped in Sprint 01 — full admin operations land in Sprint 05.',
+      note: 'Sprint 01 minimal approval gate plus Sprint 05 platform operations. Most endpoints are Super Admin only; user search also allows Support Staff.',
       endpoints: [
         {
           method: 'GET',
@@ -186,6 +187,37 @@ app.get('/api/v1', (req, res) => {
           description: 'Approve a registered user, setting is_approved = true.',
           body: null,
           note: 'No request body — the user id is passed as a path parameter.',
+        },
+        {
+          method: 'GET',
+          path: '/admin/platform-metrics',
+          auth: 'Super Admin',
+          description: 'Global stats: vault counts by type, total system liquidity, user counts, processed transaction volume, and fees collected.',
+          body: null,
+        },
+        {
+          method: 'GET',
+          path: '/admin/users',
+          auth: 'Admin Staff',
+          description: 'Search/list users. Optional query params: q (name/phone), is_suspended, is_approved, sys_role, limit, offset.',
+          body: null,
+          note: 'Super Admin or Support Staff. Example: /admin/users?q=Ama&is_approved=false',
+        },
+        {
+          method: 'PATCH',
+          path: '/admin/users/:id/suspend',
+          auth: 'Super Admin',
+          description: 'Freeze or unfreeze an account. A suspended user is blocked from every authenticated route by verifyToken — including all deposits, withdrawals, and transfers.',
+          body: { is_suspended: true },
+          note: 'Replace :id with a real user id. You cannot suspend your own account.',
+        },
+        {
+          method: 'GET',
+          path: '/admin/transactions/failed',
+          auth: 'Super Admin',
+          description: 'Failed or still-pending transactions for reconciliation. Each row is enriched with a live Paystack gateway lookup, independent of whether our own webhook ever arrived.',
+          body: null,
+          note: 'Optional query params: limit (max 50), offset.',
         },
       ],
     },
@@ -438,7 +470,7 @@ app.get('/api/v1', (req, res) => {
     <div class="border-b border-slate-200 bg-white">
       <div class="max-w-5xl mx-auto px-6 py-10">
         <h1 class="text-3xl font-bold tracking-tight text-brand-primary">API Reference</h1>
-        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–04 — Foundation/Auth, Personal Susu/Payments, Syndicate Groups, and Internal Transfers/Cron Payouts. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
+        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–05 — Foundation/Auth, Personal Susu/Payments, Syndicate Groups, Internal Transfers/Cron Payouts, and Platform Operations. All Sprint 01–05 endpoints are implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for the full V1.1 roadmap.</p>
         <div class="mt-5 flex flex-wrap gap-x-8 gap-y-2 text-xs font-mono text-slate-500 border-t border-slate-100 pt-4">
           <span><span class="text-slate-400">Base URL</span> &nbsp; /api/v1</span>
           <span><span class="text-slate-400">Database</span> &nbsp; Neon PostgreSQL</span>

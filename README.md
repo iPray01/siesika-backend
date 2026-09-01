@@ -161,8 +161,28 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - Live Paystack testing surfaced a real merchant-account constraint (not a code issue): bulk transfers require disabling "Transfer Confirmation" OTP in the Paystack dashboard. The refund-on-failure path was confirmed correct against this real failure.
 - Cron auth uses `crypto.timingSafeEqual` against `CRON_SECRET`, the same constant-time pattern as the Paystack webhook signature check.
 
-### Not yet built
-Everything from Sprint 05 onward (full admin operations: platform metrics, user search/suspend, failed-transaction reconciliation). Do not add routes for these ahead of their sprint.
+## Implemented so far — Sprint 05 (Platform Operations & Super Admin Controls)
+
+Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_05_ADMIN_OPERATIONS.md`
+
+### Endpoints
+
+| Method | Endpoint | Auth | Purpose |
+|---|---|---|---|
+| GET | `/api/v1/admin/platform-metrics` | Super Admin | Vault counts by type, total system liquidity, user counts, processed volume, fees collected |
+| GET | `/api/v1/admin/users` | Super Admin or Support Staff | Search/list users — `q`, `is_suspended`, `is_approved`, `sys_role`, `limit`, `offset` |
+| PATCH | `/api/v1/admin/users/:id/suspend` | Super Admin | Freeze/unfreeze an account |
+| GET | `/api/v1/admin/transactions/failed` | Super Admin | Failed/pending transactions, each enriched with a live Paystack gateway lookup |
+
+### Key implementation details
+- Suspension enforcement needed no new code — `verifyToken` has blocked suspended users from every authenticated route since Sprint 01. This sprint just adds the endpoint to actually set the flag. Live-tested: a suspended user is rejected at login itself.
+- `requireAdminStaff` (new) allows `super_admin` **or** `support_staff`, distinct from the existing `requireSuperAdmin` — only user search uses the looser gate.
+- `transactions.failure_reason TEXT` (new column) is now populated by every settlement/refund path, threading Paystack's actual failure message through — previously that information was discarded once a transaction flipped to `failed`.
+- "Gateway status" in the failed-transactions listing is a **live** Paystack lookup (`GET /transaction/verify/:reference` or `GET /transfer/verify/:reference`, capped to the current page), not a cached column — it's meant to answer "what does Paystack actually think happened" independent of whether our own webhook ever arrived. Degrades to `null` on an unresolvable reference rather than breaking the listing.
+- A Super Admin can't suspend their own account (guard added while implementing, not in the original spec).
+
+### All Sprint 01–05 endpoints are now implemented
+The remaining items explicitly marked out-of-scope across the sprint specs are not built and should not be added without a new spec: rotational week-by-week Susu payouts, automated recurring MoMo pull debits, micro-lending, automated credit scoring, and any admin/compliance rule not named in a spec.
 
 ## Project structure
 
@@ -174,7 +194,7 @@ config/fees.js            Deposit/withdrawal fee constants
 db/init.sql               Schema
 controllers/               Route handlers (auth, admin, vault, payment, group, transfer, cron)
 routes/                    Route definitions (auth, users, admin, vaults, groups, payments, webhooks, transactions, transfers, cron)
-middleware/auth.js         verifyToken, requireSuperAdmin, requireApproved
+middleware/auth.js         verifyToken, requireSuperAdmin, requireAdminStaff, requireApproved
 middleware/group.js        loadGroupVault, requireGroupMember, requireGroupAdmin
 middleware/cron.js         requireCronSecret
 middleware/rateLimiters.js authLimiter, apiLimiter

@@ -92,6 +92,12 @@ const initiateTransfer = ({ amountCedis, recipientCode, reference, reason }) => 
   });
 };
 
+// Live gateway lookups for admin reconciliation (Sprint 05) — independent of whether our
+// own webhook ever arrived, so a stuck 'pending' transaction can be checked against what
+// Paystack actually did.
+const verifyChargeStatus = (reference) => paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
+const verifyTransferStatus = (reference) => paystackRequest(`/transfer/verify/${encodeURIComponent(reference)}`);
+
 // transfers: [{ amountCedis, recipientCode, reference, reason }, ...]
 const initiateBulkTransfer = (transfers) => {
   return paystackRequest('/transfer/bulk', {
@@ -134,5 +140,7 @@ module.exports = {
   createTransferRecipient,
   initiateTransfer,
   initiateBulkTransfer,
+  verifyChargeStatus,
+  verifyTransferStatus,
   verifyWebhookSignature,
 };

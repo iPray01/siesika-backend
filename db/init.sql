@@ -59,6 +59,7 @@ CREATE TABLE transactions (
     tx_type tx_type NOT NULL,
     status tx_status NOT NULL DEFAULT 'pending',
     gateway_reference VARCHAR(100) UNIQUE,
+    failure_reason TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 

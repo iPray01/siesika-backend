@@ -1,4 +1,11 @@
 const db = require('../config/db');
+const paystack = require('../utils/paystack');
+
+const clampInt = (value, { min, max, fallback }) => {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
 
 /**
  * List users pending admin approval
@@ -51,7 +58,218 @@ const approveUser = async (req, res) => {
   }
 };
 
+/**
+ * Global platform metrics
+ * GET /api/v1/admin/platform-metrics
+ */
+const getPlatformMetrics = async (req, res) => {
+  try {
+    const [vaultCounts, liquidity, userCounts, processedVolume] = await Promise.all([
+      db.query(`SELECT v_type, COUNT(*) AS count FROM vaults GROUP BY v_type`),
+      db.query(`SELECT COALESCE(SUM(contributed_amount), 0) AS total FROM vault_members WHERE status = 'active'`),
+      db.query(
+        `SELECT COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE is_approved) AS approved,
+                COUNT(*) FILTER (WHERE is_suspended) AS suspended
+         FROM users`
+      ),
+      db.query(
+        `SELECT COALESCE(SUM(amount), 0) AS volume, COALESCE(SUM(gateway_fee), 0) AS fees
+         FROM transactions WHERE status = 'success'`
+      ),
+    ]);
+
+    const activeVaults = vaultCounts.rows.reduce((acc, row) => {
+      acc[row.v_type] = Number(row.count);
+      return acc;
+    }, { personal: 0, group: 0 });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        active_vaults: { ...activeVaults, total: activeVaults.personal + activeVaults.group },
+        total_system_liquidity: liquidity.rows[0].total,
+        users: {
+          total: Number(userCounts.rows[0].total),
+          approved: Number(userCounts.rows[0].approved),
+          suspended: Number(userCounts.rows[0].suspended),
+        },
+        processed_transaction_volume: processedVolume.rows[0].volume,
+        fees_collected: processedVolume.rows[0].fees,
+      },
+    });
+  } catch (error) {
+    console.error('Get Platform Metrics Error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Search/list users with status filters
+ * GET /api/v1/admin/users
+ */
+const listUsers = async (req, res) => {
+  try {
+    const { q, is_suspended, is_approved, sys_role } = req.query;
+    const limit = clampInt(req.query.limit, { min: 1, max: 200, fallback: 50 });
+    const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+
+    const conditions = [];
+    const params = [];
+
+    if (q) {
+      params.push(`%${q}%`);
+      conditions.push(`(full_name ILIKE $${params.length} OR phone_number ILIKE $${params.length})`);
+    }
+    if (is_suspended === 'true' || is_suspended === 'false') {
+      params.push(is_suspended === 'true');
+      conditions.push(`is_suspended = $${params.length}`);
+    }
+    if (is_approved === 'true' || is_approved === 'false') {
+      params.push(is_approved === 'true');
+      conditions.push(`is_approved = $${params.length}`);
+    }
+    if (sys_role && ['user', 'super_admin', 'support_staff'].includes(sys_role)) {
+      params.push(sys_role);
+      conditions.push(`sys_role = $${params.length}`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    params.push(limit);
+    params.push(offset);
+
+    const result = await db.query(
+      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, created_at
+       FROM users
+       ${whereClause}
+       ORDER BY created_at DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+
+    const countResult = await db.query(`SELECT COUNT(*) AS total FROM users ${whereClause}`, params.slice(0, params.length - 2));
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows,
+      pagination: { total: Number(countResult.rows[0].total), limit, offset },
+    });
+  } catch (error) {
+    console.error('List Users Error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Freeze/unfreeze a user account. Suspension is enforced everywhere by verifyToken
+ * (middleware/auth.js), which already blocks a suspended user from every authenticated
+ * route — including all deposits, withdrawals, and transfers — before it reaches any
+ * route handler. This endpoint only flips the flag.
+ * PATCH /api/v1/admin/users/:id/suspend
+ */
+const suspendUser = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { is_suspended } = req.body;
+
+    if (typeof is_suspended !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'is_suspended must be a boolean.' });
+    }
+    if (id === req.user.id) {
+      return res.status(400).json({ success: false, message: 'You cannot suspend your own account.' });
+    }
+
+    const result = await db.query(
+      `UPDATE users
+       SET is_suspended = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, full_name, phone_number, sys_role, is_suspended, is_approved, updated_at`,
+      [is_suspended, id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: is_suspended ? 'Account suspended.' : 'Account unsuspended.',
+      data: result.rows[0],
+    });
+  } catch (error) {
+    console.error('Suspend User Error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+// Best-effort live lookup — a gateway hiccup here must never break the reconciliation
+// listing itself, so failures are swallowed into a null gateway_status.
+const fetchLiveGatewayStatus = async (tx) => {
+  try {
+    if (tx.tx_type === 'momo_deposit') {
+      const result = await paystack.verifyChargeStatus(tx.gateway_reference);
+      return result.ok && result.data.data ? result.data.data.status : null;
+    }
+    if (tx.tx_type === 'momo_withdrawal' || tx.tx_type === 'final_payout') {
+      const result = await paystack.verifyTransferStatus(tx.gateway_reference);
+      return result.ok && result.data.data ? result.data.data.status : null;
+    }
+    return null; // internal_transfer never touches the gateway
+  } catch (error) {
+    console.error('Fetch Live Gateway Status Error:', error);
+    return null;
+  }
+};
+
+/**
+ * Failed/unconfirmed transactions for audit and reconciliation. Enriches each row (current
+ * page only) with a live Paystack lookup, independent of whether our webhook ever arrived —
+ * this is the "gateway/webhook timeout diagnostics" deliverable.
+ * GET /api/v1/admin/transactions/failed
+ */
+const listFailedTransactions = async (req, res) => {
+  try {
+    const limit = clampInt(req.query.limit, { min: 1, max: 50, fallback: 20 });
+    const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+
+    const result = await db.query(
+      `SELECT t.id, t.user_id, u.full_name, u.phone_number,
+              t.source_vault_id, t.destination_vault_id, t.amount, t.gateway_fee,
+              t.tx_type, t.status AS ledger_status, t.gateway_reference, t.failure_reason, t.created_at
+       FROM transactions t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.status IN ('pending', 'failed')
+       ORDER BY t.created_at DESC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+
+    const enriched = await Promise.all(
+      result.rows.map(async (tx) => ({
+        ...tx,
+        gateway_status: tx.gateway_reference ? await fetchLiveGatewayStatus(tx) : null,
+      }))
+    );
+
+    const countResult = await db.query(`SELECT COUNT(*) AS total FROM transactions WHERE status IN ('pending', 'failed')`);
+
+    return res.status(200).json({
+      success: true,
+      data: enriched,
+      pagination: { total: Number(countResult.rows[0].total), limit, offset },
+    });
+  } catch (error) {
+    console.error('List Failed Transactions Error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
 module.exports = {
   listPendingUsers,
   approveUser,
+  getPlatformMetrics,
+  listUsers,
+  suspendUser,
+  listFailedTransactions,
 };
