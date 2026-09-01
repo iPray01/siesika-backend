@@ -92,7 +92,7 @@ const processVaultPayouts = async (req, res) => {
       });
 
       if (!recipientResponse.ok) {
-        await refundFailedDebit(q.reference, q.balance, q.vault_id, q.user_id);
+        await refundFailedDebit(q.reference, q.balance, q.vault_id, q.user_id, recipientResponse.data && recipientResponse.data.message);
         recipientFailures.push({ user_id: q.user_id, vault_id: q.vault_id, gateway: recipientResponse.data });
         continue;
       }
@@ -119,7 +119,7 @@ const processVaultPayouts = async (req, res) => {
       // The gateway rejected the whole batch — refund every reservation that made it this far.
       for (const t of bulkTransfers) {
         const q = queued.find((item) => item.reference === t.reference);
-        await refundFailedDebit(t.reference, q.balance, q.vault_id, q.user_id);
+        await refundFailedDebit(t.reference, q.balance, q.vault_id, q.user_id, bulkResponse.data && bulkResponse.data.message);
       }
       return res.status(502).json({
         success: false,

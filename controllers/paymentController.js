@@ -168,7 +168,7 @@ const withdraw = async (req, res) => {
     });
 
     if (!recipientResponse.ok) {
-      await refundFailedDebit(reference, requestedAmount, vaultId, userId);
+      await refundFailedDebit(reference, requestedAmount, vaultId, userId, recipientResponse.data && recipientResponse.data.message);
       return res.status(502).json({
         success: false,
         message: 'Failed to register payout recipient with the payment gateway.',
@@ -185,7 +185,7 @@ const withdraw = async (req, res) => {
     });
 
     if (!transferResponse.ok) {
-      await refundFailedDebit(reference, requestedAmount, vaultId, userId);
+      await refundFailedDebit(reference, requestedAmount, vaultId, userId, transferResponse.data && transferResponse.data.message);
       return res.status(502).json({
         success: false,
         message: 'Failed to initiate MoMo payout with the payment gateway.',
@@ -210,13 +210,13 @@ const withdraw = async (req, res) => {
   }
 };
 
-const refundFailedDebit = async (reference, amount, vaultId, userId) => {
+const refundFailedDebit = async (reference, amount, vaultId, userId, reason) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
     await client.query(
-      `UPDATE transactions SET status = 'failed' WHERE gateway_reference = $1 AND status = 'pending'`,
-      [reference]
+      `UPDATE transactions SET status = 'failed', failure_reason = $2 WHERE gateway_reference = $1 AND status = 'pending'`,
+      [reference, reason || null]
     );
     await client.query(
       `UPDATE vault_members SET contributed_amount = contributed_amount + $1
@@ -236,7 +236,7 @@ const refundFailedDebit = async (reference, amount, vaultId, userId) => {
  * Settle a deposit once Paystack confirms the charge outcome. Idempotent —
  * a transaction is only ever moved out of 'pending' once.
  */
-const settleDeposit = async (reference, outcome) => {
+const settleDeposit = async (reference, outcome, reason) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -256,7 +256,10 @@ const settleDeposit = async (reference, outcome) => {
 
     const tx = txResult.rows[0];
     const newStatus = outcome === 'success' ? 'success' : 'failed';
-    await client.query(`UPDATE transactions SET status = $1 WHERE id = $2`, [newStatus, tx.id]);
+    await client.query(
+      `UPDATE transactions SET status = $1, failure_reason = $2 WHERE id = $3`,
+      [newStatus, outcome === 'failed' ? reason || null : null, tx.id]
+    );
 
     if (outcome === 'success') {
       await client.query(
@@ -280,7 +283,7 @@ const settleDeposit = async (reference, outcome) => {
  * Both reserve (deduct) the balance at request time, so a failure must refund it — the
  * settlement shape is identical, only the originating flow differs.
  */
-const settleDebit = async (reference, outcome) => {
+const settleDebit = async (reference, outcome, reason) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -300,7 +303,10 @@ const settleDebit = async (reference, outcome) => {
 
     const tx = txResult.rows[0];
     const newStatus = outcome === 'success' ? 'success' : 'failed';
-    await client.query(`UPDATE transactions SET status = $1 WHERE id = $2`, [newStatus, tx.id]);
+    await client.query(
+      `UPDATE transactions SET status = $1, failure_reason = $2 WHERE id = $3`,
+      [newStatus, outcome === 'failed' ? reason || null : null, tx.id]
+    );
 
     if (outcome === 'failed') {
       await client.query(
@@ -334,16 +340,19 @@ const paystackWebhook = async (req, res) => {
 
     const event = req.body || {};
     const reference = event.data && event.data.reference;
+    // Paystack uses different field names for the human-readable failure detail
+    // depending on event type — check both.
+    const reason = event.data && (event.data.gateway_response || event.data.message);
 
     if (reference) {
       if (event.event === 'charge.success') {
         await settleDeposit(reference, 'success');
       } else if (event.event === 'charge.failed') {
-        await settleDeposit(reference, 'failed');
+        await settleDeposit(reference, 'failed', reason);
       } else if (event.event === 'transfer.success') {
         await settleDebit(reference, 'success');
       } else if (event.event === 'transfer.failed' || event.event === 'transfer.reversed') {
-        await settleDebit(reference, 'failed');
+        await settleDebit(reference, 'failed', reason);
       }
     }
 
@@ -363,7 +372,7 @@ const listTransactions = async (req, res) => {
   try {
     const userId = req.user.id;
     const result = await db.query(
-      `SELECT id, source_vault_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, created_at
+      `SELECT id, source_vault_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, failure_reason, created_at
        FROM transactions
        WHERE user_id = $1
        ORDER BY created_at DESC`,

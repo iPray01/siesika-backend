@@ -44,6 +44,14 @@ const requireSuperAdmin = (req, res, next) => {
   next();
 };
 
+// 2b. Admin Staff Gate — Super Admin or Support Staff (read/search-oriented admin actions).
+const requireAdminStaff = (req, res, next) => {
+  if (!req.user || !['super_admin', 'support_staff'].includes(req.user.sys_role)) {
+    return res.status(403).json({ success: false, message: 'Access forbidden. Admin staff rights required.' });
+  }
+  next();
+};
+
 // 3. Admin-Approval Gate — blocks financial/transacting routes until an admin approves the account.
 const requireApproved = (req, res, next) => {
   if (!req.user || !req.user.is_approved) {
@@ -58,5 +66,6 @@ const requireApproved = (req, res, next) => {
 module.exports = {
   verifyToken,
   requireSuperAdmin,
+  requireAdminStaff,
   requireApproved,
 };
