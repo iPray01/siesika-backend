@@ -80,6 +80,13 @@ const initializeDeposit = async (req, res) => {
     });
 
     if (!chargeResponse.ok) {
+      // The 502 response already carries this in `gateway`, but that's only visible in
+      // the client's own response — nothing about *why* Paystack rejected the charge was
+      // previously logged server-side, making this undiagnosable from Vercel logs alone.
+      req.log.error(
+        { gatewayStatus: chargeResponse.status, gateway: chargeResponse.data },
+        'Paystack Charge Failed'
+      );
       return res.status(502).json({
         success: false,
         message: 'Failed to initialize MoMo deposit with the payment gateway.',
@@ -239,6 +246,10 @@ const withdraw = async (req, res) => {
     });
 
     if (!recipientResponse.ok) {
+      req.log.error(
+        { gatewayStatus: recipientResponse.status, gateway: recipientResponse.data },
+        'Paystack Create Transfer Recipient Failed'
+      );
       await refundFailedDebit(reference, requestedAmount, vaultId, userId, recipientResponse.data && recipientResponse.data.message);
       return res.status(502).json({
         success: false,
@@ -256,6 +267,10 @@ const withdraw = async (req, res) => {
     });
 
     if (!transferResponse.ok) {
+      req.log.error(
+        { gatewayStatus: transferResponse.status, gateway: transferResponse.data },
+        'Paystack Initiate Transfer Failed'
+      );
       await refundFailedDebit(reference, requestedAmount, vaultId, userId, transferResponse.data && transferResponse.data.message);
       return res.status(502).json({
         success: false,
