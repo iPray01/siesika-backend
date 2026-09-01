@@ -107,7 +107,7 @@ const register = async (req, res) => {
     delete newUser.token_version; // internal only — never leak it in the response body
 
     const smsMessage = `Your SieSika verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
-    await sendSms(req.log, trimmedPhone, smsMessage);
+    const sandboxed = await sendSms(req.log, trimmedPhone, smsMessage);
 
     return res.status(201).json({
       success: true,
@@ -115,6 +115,9 @@ const register = async (req, res) => {
       data: {
         user: newUser,
         token,
+        // Dev-only convenience: no real SMS was sent, so the OTP is otherwise only visible
+        // in server logs or the DB. Never present once SMS_SANDBOX_MODE is off.
+        ...(sandboxed ? { sandbox_otp: otp } : {}),
       },
     });
   } catch (error) {
@@ -202,9 +205,13 @@ const resendRegistrationOtp = async (req, res) => {
     );
 
     const smsMessage = `Your SieSika verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
-    await sendSms(req.log, trimmedPhone, smsMessage);
+    const sandboxed = await sendSms(req.log, trimmedPhone, smsMessage);
 
-    return res.status(200).json({ success: true, message: 'Verification code resent.' });
+    return res.status(200).json({
+      success: true,
+      message: 'Verification code resent.',
+      ...(sandboxed ? { data: { sandbox_otp: otp } } : {}),
+    });
   } catch (error) {
     req.log.error({ err: error }, 'Resend Registration OTP Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
@@ -441,11 +448,12 @@ const forgotPassword = async (req, res) => {
     );
 
     const smsMessage = `Your SieSika password reset code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
-    await sendSms(req.log, formattedPhone, smsMessage);
+    const sandboxed = await sendSms(req.log, formattedPhone, smsMessage);
 
     return res.status(200).json({
       success: true,
-      message: 'Password reset OTP sent successfully.'
+      message: 'Password reset OTP sent successfully.',
+      ...(sandboxed ? { data: { sandbox_otp: otp } } : {}),
     });
   } catch (error) {
     req.log.error({ err: error }, 'Forgot Password Error');
