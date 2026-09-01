@@ -10,7 +10,9 @@ const verifyToken = async (req, res, next) => {
     }
 
     const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    // Pin the algorithm — without this, jsonwebtoken accepts any algorithm the token
+    // header claims, which is how algorithm-confusion attacks forge valid-looking tokens.
+    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
 
     // Verify user exists and check suspension status
     const result = await db.query(

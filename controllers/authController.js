@@ -2,6 +2,19 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../config/db');
+const { isValidPhoneNumber, isValidMomoNetwork, isValidPassword, MIN_PASSWORD_LENGTH } = require('../utils/validators');
+
+const signToken = (user) =>
+  jwt.sign(
+    { userId: user.id, sys_role: user.sys_role },
+    process.env.JWT_SECRET,
+    { expiresIn: process.env.JWT_EXPIRES_IN || '7d', algorithm: 'HS256' }
+  );
+
+// Fixed dummy hash so a login attempt for a non-existent phone number still runs bcrypt.compare —
+// otherwise "user not found" returns instantly while "wrong password" takes bcrypt's ~100ms,
+// letting an attacker enumerate registered phone numbers purely from response timing.
+const DUMMY_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8gJ0v.YrHkMdF6fV5v2VvS3xY2s3Hy';
 
 /**
  * Register a new user
@@ -12,10 +25,22 @@ const register = async (req, res) => {
     const { full_name, phone_number, momo_network, password } = req.body;
 
     if (!full_name || !phone_number || !momo_network || !password) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Full name, phone number, MoMo network, and password are required.' 
+      return res.status(400).json({
+        success: false,
+        message: 'Full name, phone number, MoMo network, and password are required.'
       });
+    }
+
+    if (!isValidPhoneNumber(phone_number)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid Ghana phone number (e.g. 0551234567).' });
+    }
+
+    if (!isValidMomoNetwork(momo_network)) {
+      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, VODAFONE, AIRTELTIGO.' });
+    }
+
+    if (!isValidPassword(password)) {
+      return res.status(400).json({ success: false, message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
 
     const existingUser = await db.query(
@@ -41,12 +66,7 @@ const register = async (req, res) => {
     );
 
     const newUser = result.rows[0];
-
-    const token = jwt.sign(
-      { userId: newUser.id, sys_role: newUser.sys_role },
-      process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
-    );
+    const token = signToken(newUser);
 
     return res.status(201).json({
       success: true,
@@ -84,30 +104,27 @@ const login = async (req, res) => {
       [phone_number.trim()]
     );
 
-    if (result.rows.length === 0) {
+    const user = result.rows[0];
+
+    // Always run bcrypt.compare, even for a nonexistent phone number (against a fixed dummy
+    // hash), so "no such account" and "wrong password" take the same time — otherwise the
+    // fast-path 401 above would let an attacker enumerate registered phone numbers by timing.
+    const isMatch = await bcrypt.compare(password, user ? user.password_hash : DUMMY_HASH);
+
+    if (!user || !isMatch) {
       return res.status(401).json({ success: false, message: 'Invalid credentials.' });
     }
 
-    const user = result.rows[0];
-
+    // Checked only after the password is confirmed correct — otherwise anyone who merely
+    // guesses a valid phone number learns the account is suspended without proving they own it.
     if (user.is_suspended) {
-      return res.status(403).json({ 
-        success: false, 
-        message: 'Account suspended. Please contact platform support.' 
+      return res.status(403).json({
+        success: false,
+        message: 'Account suspended. Please contact platform support.'
       });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password_hash);
-    if (!isMatch) {
-      return res.status(401).json({ success: false, message: 'Invalid credentials.' });
-    }
-
-    const token = jwt.sign(
-      { userId: user.id, sys_role: user.sys_role },
-      process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
-    );
-
+    const token = signToken(user);
     delete user.password_hash;
 
     return res.status(200).json({
@@ -165,6 +182,14 @@ const updateMe = async (req, res) => {
         success: false,
         message: 'Provide at least one field to update (full_name, momo_network, or phone_number).'
       });
+    }
+
+    if (phone_number && !isValidPhoneNumber(phone_number)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid Ghana phone number (e.g. 0551234567).' });
+    }
+
+    if (momo_network && !isValidMomoNetwork(momo_network)) {
+      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, VODAFONE, AIRTELTIGO.' });
     }
 
     if (phone_number) {
@@ -295,10 +320,14 @@ const resetPassword = async (req, res) => {
     const { phone_number, otp, new_password } = req.body;
 
     if (!phone_number || !otp || !new_password) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Phone number, OTP, and new password are required.' 
+      return res.status(400).json({
+        success: false,
+        message: 'Phone number, OTP, and new password are required.'
       });
+    }
+
+    if (!isValidPassword(new_password)) {
+      return res.status(400).json({ success: false, message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
 
     const result = await db.query(

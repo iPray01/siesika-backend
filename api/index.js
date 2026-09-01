@@ -1,15 +1,51 @@
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 require('dotenv').config();
 
 const authRoutes = require('../routes/authRoutes');
 const userRoutes = require('../routes/userRoutes');
 const adminRoutes = require('../routes/adminRoutes');
+const vaultRoutes = require('../routes/vaultRoutes');
+const paymentRoutes = require('../routes/paymentRoutes');
+const webhookRoutes = require('../routes/webhookRoutes');
+const transactionRoutes = require('../routes/transactionRoutes');
+const { apiLimiter } = require('../middleware/rateLimiters');
 
 const app = express();
 
-app.use(cors());
-app.use(express.json());
+// Required behind Vercel's proxy (and any reverse proxy) so req.ip / req.protocol
+// reflect the real client, not the proxy hop — used by rate limiting and by the
+// API reference page's cURL examples.
+app.set('trust proxy', 1);
+
+// contentSecurityPolicy is off because the /api/v1 reference page loads the Tailwind
+// CDN script and Google Fonts; every other helmet protection (X-Content-Type-Options,
+// X-Frame-Options, HSTS, etc.) still applies.
+app.use(helmet({ contentSecurityPolicy: false }));
+
+const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+// No CORS_ALLOWED_ORIGINS set: reflect the request origin (permissive, fine for local
+// dev). Set it in production to restrict cross-origin requests to your actual frontend(s).
+app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : true }));
+
+app.use(express.json({
+  limit: '20kb',
+  // `verify` captures the exact raw bytes onto req.rawBody, needed to check the
+  // Paystack webhook's HMAC signature — express.json()'s parsed req.body is not
+  // guaranteed to re-serialize to the identical byte sequence Paystack signed.
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  },
+}));
+
+// General abuse/DoS backstop across the whole API — auth-specific endpoints layer a
+// stricter limiter on top (see routes/authRoutes.js).
+app.use('/api/v1', apiLimiter);
 
 // Professional HTML Interface for the API Root
 app.get('/api/v1', (req, res) => {
@@ -43,12 +79,17 @@ app.get('/api/v1', (req, res) => {
     Public: 'text-slate-500',
     'Bearer Token': 'text-brand-primary',
     'Super Admin': 'text-brand-accent',
+    'Gateway Signature': 'text-brand-accent',
   };
+
+  const tokenAuthLevels = ['Bearer Token', 'Super Admin'];
 
   const buildCurl = (ep) => {
     const lines = [`curl -X ${ep.method} '${origin}/api/v1${ep.path}'`];
-    if (ep.auth !== 'Public') {
+    if (tokenAuthLevels.includes(ep.auth)) {
       lines.push(`  -H 'Authorization: Bearer <token>'`);
+    } else if (ep.auth === 'Gateway Signature') {
+      lines.push(`  -H 'x-paystack-signature: <computed by Paystack>'`);
     }
     if (ep.body) {
       lines.push(`  -H 'Content-Type: application/json'`);
@@ -140,6 +181,69 @@ app.get('/api/v1', (req, res) => {
         },
       ],
     },
+    {
+      title: 'Personal Vault',
+      note: 'S 02 — Personal Susu vault. Creating and viewing the vault only requires login; withdrawing requires admin approval.',
+      endpoints: [
+        {
+          method: 'POST',
+          path: '/vaults/personal',
+          auth: 'Bearer Token',
+          description: 'Create the caller’s Personal Susu vault. One per user — a second attempt returns 409.',
+          body: { title: 'My Susu Vault', target_amount: 500, maturity_date: '2026-12-31' },
+          note: 'All fields optional.',
+        },
+        {
+          method: 'GET',
+          path: '/vaults/personal',
+          auth: 'Bearer Token',
+          description: 'Fetch the caller’s Personal Susu vault, including its current balance.',
+          body: null,
+        },
+        {
+          method: 'POST',
+          path: '/vaults/personal/withdraw',
+          auth: 'Bearer Token',
+          description: 'Withdraw from the vault to the caller’s registered MoMo wallet. A flat GH₵1.00 gateway fee is deducted from the payout; the requested amount is reserved from the vault balance immediately and refunded automatically if the gateway transfer fails.',
+          body: { amount: 100 },
+          note: 'Requires admin approval (is_approved = true).',
+        },
+      ],
+    },
+    {
+      title: 'Payments',
+      note: 'Sprint 02 — MoMo deposits via Paystack and the gateway webhook that settles them.',
+      endpoints: [
+        {
+          method: 'POST',
+          path: '/payments/deposit/initialize',
+          auth: 'Bearer Token',
+          description: 'Initialize a MoMo deposit push prompt for the requested amount. A 1.95% gateway fee is added on top and charged to the caller; only the requested amount is credited to the vault once Paystack confirms the charge.',
+          body: { amount: 100 },
+          note: 'Requires admin approval (is_approved = true) and an existing personal vault.',
+        },
+        {
+          method: 'POST',
+          path: '/webhooks/paystack',
+          auth: 'Gateway Signature',
+          description: 'Settles deposits and withdrawals from Paystack charge.success / charge.failed / transfer.success / transfer.failed events. Verified via the x-paystack-signature header (HMAC-SHA512), not a bearer token. Idempotent — retried deliveries for an already-settled transaction are no-ops.',
+          body: { event: 'charge.success', data: { reference: 'DEP-...' } },
+        },
+      ],
+    },
+    {
+      title: 'Transactions',
+      note: 'Sprint 02 — ledger history for the caller.',
+      endpoints: [
+        {
+          method: 'GET',
+          path: '/transactions',
+          auth: 'Bearer Token',
+          description: 'List the caller’s deposits, withdrawals, and transfers, most recent first.',
+          body: null,
+        },
+      ],
+    },
   ];
 
   const renderEndpoint = (ep) => {
@@ -181,7 +285,8 @@ app.get('/api/v1', (req, res) => {
                 <label class="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Request Body</label>
                 <textarea data-role="body" rows="6" class="w-full bg-white border border-slate-300 rounded-sm px-2 py-1.5 text-xs font-mono text-brand-primary">${JSON.stringify(ep.body, null, 2)}</textarea>
               </div>` : ''}
-              ${ep.auth !== 'Public' ? `<p class="text-[11px] text-slate-400">Uses the Sandbox Bearer Token set above.</p>` : ''}
+              ${tokenAuthLevels.includes(ep.auth) ? `<p class="text-[11px] text-slate-400">Uses the Sandbox Bearer Token set above.</p>` : ''}
+              ${ep.auth === 'Gateway Signature' ? `<p class="text-[11px] text-slate-400">No signature is sent from here — expect a 401. This endpoint is only callable by Paystack.</p>` : ''}
               <button type="button" data-role="send" class="text-[11px] font-bold uppercase tracking-wider bg-brand-primary text-white px-4 py-2 rounded-sm hover:bg-brand-primary/90 transition-colors">Send Request</button>
             </div>
 
@@ -250,7 +355,7 @@ app.get('/api/v1', (req, res) => {
     <div class="border-b border-slate-200 bg-white">
       <div class="max-w-5xl mx-auto px-6 py-10">
         <h1 class="text-3xl font-bold tracking-tight text-brand-primary">API Reference</h1>
-        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprint 01 — Foundation, Authentication &amp; Password Recovery. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
+        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–02 — Foundation/Auth and Personal Susu/Payments. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
         <div class="mt-5 flex flex-wrap gap-x-8 gap-y-2 text-xs font-mono text-slate-500 border-t border-slate-100 pt-4">
           <span><span class="text-slate-400">Base URL</span> &nbsp; /api/v1</span>
           <span><span class="text-slate-400">Database</span> &nbsp; Neon PostgreSQL</span>
@@ -363,7 +468,7 @@ app.get('/api/v1', (req, res) => {
               }
             }
 
-            if (authLevel !== 'Public' && tokenInput && tokenInput.value.trim()) {
+            if ((authLevel === 'Bearer Token' || authLevel === 'Super Admin') && tokenInput && tokenInput.value.trim()) {
               options.headers['Authorization'] = 'Bearer ' + tokenInput.value.trim();
             }
 
@@ -413,5 +518,30 @@ app.get('/api/v1', (req, res) => {
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1/vaults', vaultRoutes);
+app.use('/api/v1/payments', paymentRoutes);
+app.use('/api/v1/webhooks', webhookRoutes);
+app.use('/api/v1/transactions', transactionRoutes);
+
+// Consistent JSON 404 for unmatched /api/v1/* paths, instead of Express's default HTML page.
+app.use('/api/v1', (req, res) => {
+  res.status(404).json({ success: false, message: 'Not found.' });
+});
+
+// Global error handler — last middleware, catches anything a route didn't handle itself
+// (most notably express.json() rejecting malformed request bodies) and always responds
+// with clean JSON instead of Express's default HTML error page, which in non-production
+// includes a full stack trace.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ success: false, message: 'Malformed JSON in request body.' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, message: 'Request body too large.' });
+  }
+  console.error('Unhandled Error:', err);
+  return res.status(500).json({ success: false, message: 'Internal server error.' });
+});
 
 module.exports = app;

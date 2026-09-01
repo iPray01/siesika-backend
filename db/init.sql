@@ -67,3 +67,7 @@ CREATE INDEX idx_vault_members_user ON vault_members(user_id);
 CREATE INDEX idx_vault_members_vault ON vault_members(vault_id);
 CREATE INDEX idx_transactions_user ON transactions(user_id);
 CREATE INDEX idx_transactions_ref ON transactions(gateway_reference);
+
+-- One personal vault per user (Sprint 02) — DB-level guard against a race
+-- creating two personal vaults from concurrent duplicate requests.
+CREATE UNIQUE INDEX idx_one_personal_vault_per_user ON vaults(created_by) WHERE v_type = 'personal';

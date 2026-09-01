@@ -9,6 +9,7 @@ This project is built **sprint by sprint** against `sprints/SieSika_V1.1_Sprint_
 - Neon Serverless PostgreSQL (`pg`)
 - JWT authentication, bcrypt password hashing
 - Arkesel v2 SMS API for OTP delivery
+- Paystack API for MoMo deposits (charge) and withdrawals (transfer)
 - API prefix: `/api/v1/*`
 
 ## Setup
@@ -40,6 +41,29 @@ See `.env.example` for the full list. Notable ones:
 - `JWT_SECRET`, `JWT_EXPIRES_IN` — auth token signing.
 - `ARKESEL_API_KEY`, `ARKESEL_SENDER_ID` — OTP SMS delivery.
 - `SMS_SANDBOX_MODE` — defaults to `true`. While true, forgot-password OTPs are logged to the console instead of sent via Arkesel, so no SMS credits are burned in development. Set to `false` (and provide a real `ARKESEL_API_KEY`) to send live SMS.
+- `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY` — deposit/withdrawal calls hit Paystack's real API directly (test-mode keys hit their test environment). There is no sandbox toggle for payments the way there is for SMS.
+- `CORS_ALLOWED_ORIGINS` — comma-separated frontend origins. Unset in dev (permissive); set explicitly before deploying to production.
+
+## Security Controls
+
+Cuts across sprints, so it's documented once here rather than duplicated per sprint file. Everything below was added and live-tested against the real local Postgres + Paystack test API, not just reasoned about.
+
+| Control | Where | What it defends against |
+|---|---|---|
+| `helmet()` (CSP off, everything else on) | `api/index.js` | Clickjacking, MIME-sniffing, and other header-level attacks. CSP is off only because the `/api/v1` reference page loads the Tailwind CDN script + Google Fonts. |
+| `trust proxy` set | `api/index.js` | Without it, behind Vercel's proxy `req.ip`/`req.protocol` reflect the proxy, not the client — breaking rate limiting and the reference page's cURL host. |
+| CORS allowlist via `CORS_ALLOWED_ORIGINS` | `api/index.js` | Restricts cross-origin requests to known frontends in production; permissive by default in dev. |
+| `express.json({ limit: '20kb' })` | `api/index.js` | Oversized-payload DoS. |
+| Rate limiting — 10/15min on auth endpoints, 300/15min general | `middleware/rateLimiters.js`, `routes/authRoutes.js` | Brute-force login, credential stuffing, and reset-OTP guessing (the OTP itself has ~16.7M combinations but is only safe if guessing is throttled). Live-tested: 8th rapid login attempt in a window returns 429. |
+| Global JSON error handler + JSON 404 | `api/index.js` | Malformed request bodies and unmatched routes previously fell through to Express's default HTML error page, which can include a stack trace in non-production. Now always clean JSON, no stack traces. |
+| JWT algorithm pinned (`algorithms: ['HS256']` on verify, `algorithm: 'HS256'` on sign) | `middleware/auth.js`, `controllers/authController.js` | Algorithm-confusion attacks, where a forged token claims a different algorithm than the server expects. |
+| Login timing equalized (dummy `bcrypt.compare` for nonexistent accounts) | `controllers/authController.js` | Without this, "no such account" returned instantly while "wrong password" took ~70ms of real bcrypt work — the gap lets an attacker enumerate registered phone numbers purely from response time. Live-measured: both cases now land in the same ~70–95ms band. |
+| Suspended-account check moved after password verification | `controllers/authController.js` | Previously an attacker who merely *guessed* a valid phone number learned the account was suspended without proving they knew the password. |
+| Constant-time webhook signature comparison (`crypto.timingSafeEqual`) | `utils/paystack.js` | A plain `===` string comparison leaks how many leading bytes matched via response timing, letting an attacker recover a valid Paystack signature byte-by-byte. |
+| Input validation: phone format, MoMo network allowlist, password ≥ 8 chars, amount bounds | `utils/validators.js`, used in `authController`, `vaultController`, `paymentController` | Malformed/malicious input reaching the DB or Paystack. Amount validation specifically uses `Number.isFinite`, not `isNaN` — `isNaN(Infinity)` is `false`, so the old check let `"Infinity"` through as a valid amount. |
+| Reused (constant) DB-level user role/status lookup on every request, not the JWT's stale claims | `middleware/auth.js` (pre-existing, Sprint 01) | A demoted/suspended user's still-valid-looking JWT can't retain old privileges — every request re-checks `sys_role`/`is_suspended`/`is_approved` from the database. |
+
+**Known accepted risk, not fixed:** registration and login both reveal whether a phone number is already registered (409 on register, and account-suspended detail post-password-check on login) — standard UX tradeoff for most consumer apps, not hardened further here.
 
 ## Implemented so far — Sprint 01 (Foundation, Auth & Password Recovery)
 
@@ -75,20 +99,46 @@ A shared **Sandbox Bearer Token** field at the top of the page (persisted in the
 - `is_suspended` — blocks login entirely (checked in `middleware/auth.js` and `authController.login`).
 - `is_approved` — defaults to `false` on registration; does **not** block login or profile access, but must gate any future financial/transacting route via the `requireApproved` middleware exported from `middleware/auth.js`. Lifted only by a Super Admin via the approve endpoint above.
 
+## Implemented so far — Sprint 02 (Personal Susu, Payments & Ledger)
+
+Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_02_PERSONAL_SUSU_PAYMENTS.md`
+
+### Endpoints
+
+| Method | Endpoint | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/v1/vaults/personal` | Bearer token | Create the caller's Personal Susu vault (one per user) |
+| GET | `/api/v1/vaults/personal` | Bearer token | Fetch the caller's vault, including current balance |
+| POST | `/api/v1/vaults/personal/withdraw` | Bearer token + approved | Withdraw to the caller's MoMo wallet, GH₵1.00 flat fee |
+| POST | `/api/v1/payments/deposit/initialize` | Bearer token + approved | Initialize a MoMo deposit push prompt, 1.95% fee added on top |
+| POST | `/api/v1/webhooks/paystack` | Gateway signature | Settles deposits/withdrawals from Paystack charge/transfer events |
+| GET | `/api/v1/transactions` | Bearer token | List the caller's transaction history |
+
+### Key implementation details
+- Vault creation/viewing only needs login; deposit and withdraw require `requireApproved` (Sprint 01's admin-approval gate) since those move real money.
+- Deposits and withdrawals hit Paystack's real test API directly — verified live, including one real bug caught during testing: `POST /charge`'s MoMo provider code (`mtn`/`vod`/`atl`) and `POST /transferrecipient`'s `bank_code` (`MTN`/`VOD`/`ATL`) use different casing. See `utils/paystack.js`.
+- The Paystack webhook is verified via HMAC-SHA512 over the raw request body (`x-paystack-signature` header), not a bearer token — `api/index.js` captures `req.rawBody` for this. Settlement is idempotent: a replayed webhook for an already-settled transaction is a verified no-op.
+- Withdrawals reserve (deduct) the balance immediately in a DB transaction, then call Paystack; any gateway failure refunds the reservation automatically — live-tested against two different real Paystack failure responses.
+- One personal vault per user is enforced at the DB level (`idx_one_personal_vault_per_user`), not just in application code.
+
 ### Not yet built
-Everything under Sprint 02 onward (MoMo deposits, personal vaults, syndicates, internal transfers, cron payouts, full admin operations). Do not add routes for these ahead of their sprint.
+Everything from Sprint 03 onward (group syndicates, internal personal→group transfers, cron maturity payouts, full admin operations). Do not add routes for these ahead of their sprint.
 
 ## Project structure
 
 ```
-api/index.js          Express app, route mounting, root docs page
-server.js             Local dev entrypoint (node/nodemon)
-config/db.js          Postgres pool
-db/init.sql           Schema
-controllers/          Route handlers (authController, adminController)
-routes/               Route definitions (authRoutes, userRoutes, adminRoutes)
-middleware/auth.js    verifyToken, requireSuperAdmin, requireApproved
-sprints/              Sprint specs — source of truth for scope
+api/index.js              Express app, route mounting, security middleware, root docs page
+server.js                 Local dev entrypoint (node/nodemon)
+config/db.js              Postgres pool
+config/fees.js            Deposit/withdrawal fee constants
+db/init.sql               Schema
+controllers/               Route handlers (auth, admin, vault, payment)
+routes/                    Route definitions (auth, users, admin, vaults, payments, webhooks, transactions)
+middleware/auth.js         verifyToken, requireSuperAdmin, requireApproved
+middleware/rateLimiters.js authLimiter, apiLimiter
+utils/paystack.js          Paystack charge/transfer/webhook-signature helpers
+utils/validators.js        Shared input validation (phone, MoMo network, password, amount)
+sprints/                    Sprint specs — source of truth for scope
 ```
 
 ## Keeping this README current

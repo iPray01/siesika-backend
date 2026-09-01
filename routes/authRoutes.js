@@ -9,12 +9,14 @@ const {
   logout
 } = require('../controllers/authController');
 const { verifyToken } = require('../middleware/auth');
+const { authLimiter } = require('../middleware/rateLimiters');
 
 // --- Public Authentication Routes ---
-router.post('/register', register);
-router.post('/login', login);
-router.post('/forgot-password', forgotPassword);
-router.post('/reset-password', resetPassword);
+// authLimiter: brute-force / credential-stuffing / OTP-guessing defense.
+router.post('/register', authLimiter, register);
+router.post('/login', authLimiter, login);
+router.post('/forgot-password', authLimiter, forgotPassword);
+router.post('/reset-password', authLimiter, resetPassword);
 
 // --- Authenticated Session Route ---
 router.post('/logout', verifyToken, logout);
