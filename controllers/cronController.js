@@ -93,6 +93,10 @@ const processVaultPayouts = async (req, res) => {
       });
 
       if (!recipientResponse.ok) {
+        req.log.error(
+          { userId: q.user_id, gatewayStatus: recipientResponse.status, gateway: recipientResponse.data },
+          'Paystack Create Transfer Recipient Failed (cron payout)'
+        );
         await refundFailedDebit(q.reference, q.balance, q.vault_id, q.user_id, recipientResponse.data && recipientResponse.data.message);
         recipientFailures.push({ user_id: q.user_id, vault_id: q.vault_id, gateway: recipientResponse.data });
         continue;
@@ -117,6 +121,10 @@ const processVaultPayouts = async (req, res) => {
     const bulkResponse = await paystack.initiateBulkTransfer(bulkTransfers);
 
     if (!bulkResponse.ok) {
+      req.log.error(
+        { gatewayStatus: bulkResponse.status, gateway: bulkResponse.data },
+        'Paystack Initiate Bulk Transfer Failed'
+      );
       // The gateway rejected the whole batch — refund every reservation that made it this far.
       for (const t of bulkTransfers) {
         const q = queued.find((item) => item.reference === t.reference);
