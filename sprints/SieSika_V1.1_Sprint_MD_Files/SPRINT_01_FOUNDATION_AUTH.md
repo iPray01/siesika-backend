@@ -52,6 +52,9 @@ Create and migrate:
 - OTP must be time-limited and protected against brute-force attempts.
 - Never store plaintext passwords or OTPs.
 
+### External-Attacker Hardening (cross-sprint)
+A dedicated pass added rate limiting, JWT algorithm pinning, a login timing-side-channel fix, and input validation — full table and rationale in the root `README.md`'s **Security Controls** section rather than duplicated here. Also applies helmet security headers and a CORS allowlist at the app level (`api/index.js`), which benefit every sprint's routes, not just Sprint 01's.
+
 ### Admin Approval Gate
 - Registration always creates the account with `is_approved = FALSE`.
 - Login and profile routes (`/auth/login`, `/users/me`) remain available to unapproved users so they can see their pending status.
