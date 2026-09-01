@@ -92,6 +92,23 @@ const initiateTransfer = ({ amountCedis, recipientCode, reference, reason }) => 
   });
 };
 
+// transfers: [{ amountCedis, recipientCode, reference, reason }, ...]
+const initiateBulkTransfer = (transfers) => {
+  return paystackRequest('/transfer/bulk', {
+    method: 'POST',
+    body: JSON.stringify({
+      currency: 'GHS',
+      source: 'balance',
+      transfers: transfers.map((t) => ({
+        amount: toPesewas(t.amountCedis),
+        recipient: t.recipientCode,
+        reference: t.reference,
+        reason: t.reason,
+      })),
+    }),
+  });
+};
+
 const verifyWebhookSignature = (rawBody, signatureHeader) => {
   if (!signatureHeader || typeof signatureHeader !== 'string' || !rawBody) return false;
 
@@ -116,5 +133,6 @@ module.exports = {
   chargeMomo,
   createTransferRecipient,
   initiateTransfer,
+  initiateBulkTransfer,
   verifyWebhookSignature,
 };

@@ -168,7 +168,7 @@ const withdraw = async (req, res) => {
     });
 
     if (!recipientResponse.ok) {
-      await refundFailedWithdrawal(reference, requestedAmount, vaultId, userId);
+      await refundFailedDebit(reference, requestedAmount, vaultId, userId);
       return res.status(502).json({
         success: false,
         message: 'Failed to register payout recipient with the payment gateway.',
@@ -185,7 +185,7 @@ const withdraw = async (req, res) => {
     });
 
     if (!transferResponse.ok) {
-      await refundFailedWithdrawal(reference, requestedAmount, vaultId, userId);
+      await refundFailedDebit(reference, requestedAmount, vaultId, userId);
       return res.status(502).json({
         success: false,
         message: 'Failed to initiate MoMo payout with the payment gateway.',
@@ -210,7 +210,7 @@ const withdraw = async (req, res) => {
   }
 };
 
-const refundFailedWithdrawal = async (reference, amount, vaultId, userId) => {
+const refundFailedDebit = async (reference, amount, vaultId, userId) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -276,10 +276,11 @@ const settleDeposit = async (reference, outcome) => {
 };
 
 /**
- * Settle a withdrawal once Paystack confirms the transfer outcome. The balance was
- * already reserved (deducted) at request time, so a failure must refund it.
+ * Settle a withdrawal or maturity payout once Paystack confirms the transfer outcome.
+ * Both reserve (deduct) the balance at request time, so a failure must refund it — the
+ * settlement shape is identical, only the originating flow differs.
  */
-const settleWithdrawal = async (reference, outcome) => {
+const settleDebit = async (reference, outcome) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -287,7 +288,7 @@ const settleWithdrawal = async (reference, outcome) => {
     const txResult = await client.query(
       `SELECT id, user_id, source_vault_id, amount, status
        FROM transactions
-       WHERE gateway_reference = $1 AND tx_type = 'momo_withdrawal'
+       WHERE gateway_reference = $1 AND tx_type IN ('momo_withdrawal', 'final_payout')
        FOR UPDATE`,
       [reference]
     );
@@ -340,9 +341,9 @@ const paystackWebhook = async (req, res) => {
       } else if (event.event === 'charge.failed') {
         await settleDeposit(reference, 'failed');
       } else if (event.event === 'transfer.success') {
-        await settleWithdrawal(reference, 'success');
+        await settleDebit(reference, 'success');
       } else if (event.event === 'transfer.failed' || event.event === 'transfer.reversed') {
-        await settleWithdrawal(reference, 'failed');
+        await settleDebit(reference, 'failed');
       }
     }
 
@@ -375,4 +376,4 @@ const listTransactions = async (req, res) => {
   }
 };
 
-module.exports = { initializeDeposit, withdraw, paystackWebhook, listTransactions };
+module.exports = { initializeDeposit, withdraw, paystackWebhook, listTransactions, refundFailedDebit };

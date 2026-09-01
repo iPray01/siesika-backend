@@ -11,6 +11,8 @@ const groupRoutes = require('../routes/groupRoutes');
 const paymentRoutes = require('../routes/paymentRoutes');
 const webhookRoutes = require('../routes/webhookRoutes');
 const transactionRoutes = require('../routes/transactionRoutes');
+const transferRoutes = require('../routes/transferRoutes');
+const cronRoutes = require('../routes/cronRoutes');
 const { apiLimiter } = require('../middleware/rateLimiters');
 
 const app = express();
@@ -83,6 +85,7 @@ app.get('/api/v1', (req, res) => {
     'Gateway Signature': 'text-brand-accent',
     'Group Member': 'text-brand-primary',
     'Group Admin': 'text-brand-accent',
+    'Vercel Cron Secret': 'text-brand-accent',
   };
 
   const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin'];
@@ -93,6 +96,8 @@ app.get('/api/v1', (req, res) => {
       lines.push(`  -H 'Authorization: Bearer <token>'`);
     } else if (ep.auth === 'Gateway Signature') {
       lines.push(`  -H 'x-paystack-signature: <computed by Paystack>'`);
+    } else if (ep.auth === 'Vercel Cron Secret') {
+      lines.push(`  -H 'Authorization: Bearer <CRON_SECRET>'`);
     }
     if (ep.body) {
       lines.push(`  -H 'Content-Type: application/json'`);
@@ -300,6 +305,27 @@ app.get('/api/v1', (req, res) => {
         },
       ],
     },
+    {
+      title: 'Internal Transfers & Maturity Payouts',
+      note: 'Sprint 04 — zero-fee Personal → Group transfers (pure Postgres, no MoMo call) and the daily Vercel Cron that pays out matured vaults.',
+      endpoints: [
+        {
+          method: 'POST',
+          path: '/transfers/internal',
+          auth: 'Bearer Token',
+          description: 'Move balance from the caller’s Personal Susu vault into a Group Syndicate they actively belong to. Atomic, zero gateway fee, settles instantly — no external MoMo call is ever made.',
+          body: { group_vault_id: '00000000-0000-0000-0000-000000000000', amount: 50 },
+          note: 'Requires admin approval (is_approved = true). Replace group_vault_id with a real group id you actively belong to.',
+        },
+        {
+          method: 'GET',
+          path: '/cron/vault-payouts',
+          auth: 'Vercel Cron Secret',
+          description: 'Finds vaults past their maturity date with no payout processed yet, reserves each eligible active member’s balance (minus the GH₵1.00 fee), and triggers one Paystack bulk transfer. Idempotent per vault — a vault with any existing final_payout transaction is skipped on future runs. Final success/failure is reconciled later via the Paystack webhook, never marked complete just because the cron ran.',
+          body: null,
+        },
+      ],
+    },
   ];
 
   const renderEndpoint = (ep) => {
@@ -343,6 +369,7 @@ app.get('/api/v1', (req, res) => {
               </div>` : ''}
               ${tokenAuthLevels.includes(ep.auth) ? `<p class="text-[11px] text-slate-400">Uses the Sandbox Bearer Token set above.</p>` : ''}
               ${ep.auth === 'Gateway Signature' ? `<p class="text-[11px] text-slate-400">No signature is sent from here — expect a 401. This endpoint is only callable by Paystack.</p>` : ''}
+              ${ep.auth === 'Vercel Cron Secret' ? `<p class="text-[11px] text-slate-400">No CRON_SECRET is sent from here — expect a 401. This endpoint is only meant to be called by Vercel Cron.</p>` : ''}
               <button type="button" data-role="send" class="text-[11px] font-bold uppercase tracking-wider bg-brand-primary text-white px-4 py-2 rounded-sm hover:bg-brand-primary/90 transition-colors">Send Request</button>
             </div>
 
@@ -411,7 +438,7 @@ app.get('/api/v1', (req, res) => {
     <div class="border-b border-slate-200 bg-white">
       <div class="max-w-5xl mx-auto px-6 py-10">
         <h1 class="text-3xl font-bold tracking-tight text-brand-primary">API Reference</h1>
-        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–03 — Foundation/Auth, Personal Susu/Payments, and Syndicate Groups. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
+        <p class="mt-2 text-sm text-slate-500 max-w-2xl">Sprints 01–04 — Foundation/Auth, Personal Susu/Payments, Syndicate Groups, and Internal Transfers/Cron Payouts. Endpoints listed below are the only ones currently implemented; see <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded-sm">sprints/</code> for planned scope.</p>
         <div class="mt-5 flex flex-wrap gap-x-8 gap-y-2 text-xs font-mono text-slate-500 border-t border-slate-100 pt-4">
           <span><span class="text-slate-400">Base URL</span> &nbsp; /api/v1</span>
           <span><span class="text-slate-400">Database</span> &nbsp; Neon PostgreSQL</span>
@@ -579,6 +606,8 @@ app.use('/api/v1/vaults/group', groupRoutes);
 app.use('/api/v1/payments', paymentRoutes);
 app.use('/api/v1/webhooks', webhookRoutes);
 app.use('/api/v1/transactions', transactionRoutes);
+app.use('/api/v1/transfers', transferRoutes);
+app.use('/api/v1/cron', cronRoutes);
 
 // Consistent JSON 404 for unmatched /api/v1/* paths, instead of Express's default HTML page.
 app.use('/api/v1', (req, res) => {
