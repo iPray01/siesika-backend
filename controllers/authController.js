@@ -61,7 +61,7 @@ const register = async (req, res) => {
     }
 
     if (!isValidMomoNetwork(momo_network)) {
-      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, VODAFONE, AIRTELTIGO.' });
+      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, TELECEL, AIRTELTIGO.' });
     }
 
     if (!isValidPassword(password)) {
@@ -72,14 +72,26 @@ const register = async (req, res) => {
     const trimmedEmail = email.trim().toLowerCase();
     const trimmedPhone = phone_number.trim();
 
-    const existingUser = await db.query(
-      `SELECT phone_number, username, email FROM users
+    const existingUsers = await db.query(
+      `SELECT id, phone_number, username, email, phone_verified FROM users
        WHERE phone_number = $1 OR username = $2 OR email = $3`,
       [trimmedPhone, trimmedUsername, trimmedEmail]
     );
 
-    if (existingUser.rows.length > 0) {
-      const conflict = existingUser.rows[0];
+    // Resume path: exactly one existing row touched by this submission, and it's the one
+    // matching this phone number, and it was never verified. A real production incident
+    // caused this: the SMS gateway was silently sandboxed, so a real user's original OTP
+    // never arrived, and they had no way to finish registering OR retry — phone/username/
+    // email were all "already registered" with no way past it. Since nothing else in the
+    // submission collides with any OTHER account (that would have produced a second row, or
+    // a different single row, either of which fails this check), it's safe to treat this as
+    // the same person retrying: update the existing row in place and issue a fresh OTP,
+    // rather than leaving them permanently stuck on a 409.
+    const phoneRow = existingUsers.rows.find((u) => u.phone_number === trimmedPhone);
+    const isResume = existingUsers.rows.length === 1 && phoneRow && !phoneRow.phone_verified;
+
+    if (existingUsers.rows.length > 0 && !isResume) {
+      const conflict = existingUsers.rows[0];
       let message = 'That account detail is already registered.';
       if (conflict.phone_number === trimmedPhone) message = 'Phone number is already registered.';
       else if (conflict.username === trimmedUsername) message = 'Username is already taken.';
@@ -95,12 +107,22 @@ const register = async (req, res) => {
     const emailOtp = generateOtp();
     const emailOtpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
 
-    const result = await db.query(
-      `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires, email_otp, email_otp_expires)
-       VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8, $9, $10)
-       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, token_version, created_at`,
-      [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt, emailOtp, emailOtpExpiresAt]
-    );
+    const result = isResume
+      ? await db.query(
+          `UPDATE users
+           SET full_name = $1, username = $2, email = $3, momo_network = $4, password_hash = $5,
+               registration_otp = $6, registration_otp_expires = $7, email_otp = $8, email_otp_expires = $9,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $10
+           RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, token_version, created_at`,
+          [full_name.trim(), trimmedUsername, trimmedEmail, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt, emailOtp, emailOtpExpiresAt, phoneRow.id]
+        )
+      : await db.query(
+          `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires, email_otp, email_otp_expires)
+           VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8, $9, $10)
+           RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, token_version, created_at`,
+          [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt, emailOtp, emailOtpExpiresAt]
+        );
 
     const newUser = result.rows[0];
     const token = signToken(newUser);
@@ -114,9 +136,11 @@ const register = async (req, res) => {
     const emailMessage = `Your SieSika email verification code is: ${emailOtp}. It expires in 15 minutes. Do not share this code with anyone.`;
     const emailSandboxed = await sendEmail(req.log, trimmedEmail, 'Verify your SieSika email', emailMessage);
 
-    return res.status(201).json({
+    return res.status(isResume ? 200 : 201).json({
       success: true,
-      message: 'Registered. Enter the verification code sent to your phone to activate your account.',
+      message: isResume
+        ? 'An unverified account with this phone number already existed — details updated and a new verification code sent.'
+        : 'Registered. Enter the verification code sent to your phone to activate your account.',
       data: {
         user: newUser,
         token,
@@ -438,7 +462,7 @@ const updateMe = async (req, res) => {
     }
 
     if (momo_network && !isValidMomoNetwork(momo_network)) {
-      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, VODAFONE, AIRTELTIGO.' });
+      return res.status(400).json({ success: false, message: 'momo_network must be one of MTN, TELECEL, AIRTELTIGO.' });
     }
 
     const trimmedUsername = username ? username.trim() : null;

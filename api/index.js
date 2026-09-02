@@ -237,7 +237,7 @@ app.get('/api/v1', (req, res) => {
           path: '/users/me',
           auth: 'Bearer Token',
           description: 'Update the authenticated user’s profile. All fields optional — provide at least one. Changing phone_number resets phone_verified to false; changing email resets email_verified to false. Both require re-verification via their respective OTP endpoints.',
-          body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', momo_network: 'VODAFONE', phone_number: '0551234567' },
+          body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', momo_network: 'TELECEL', phone_number: '0551234567' },
         },
       ],
     },

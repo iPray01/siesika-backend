@@ -16,7 +16,7 @@ CREATE TABLE users (
     username VARCHAR(30) UNIQUE,
     email VARCHAR(255) UNIQUE,
     phone_number VARCHAR(15) UNIQUE NOT NULL,
-    momo_network VARCHAR(20) NOT NULL, -- MTN, VODAFONE, AIRTELTIGO
+    momo_network VARCHAR(20) NOT NULL, -- MTN, TELECEL, AIRTELTIGO (VODAFONE accepted as a legacy alias for TELECEL — see utils/validators.js)
     password_hash VARCHAR(255) NOT NULL,
     sys_role platform_role NOT NULL DEFAULT 'user',
     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
