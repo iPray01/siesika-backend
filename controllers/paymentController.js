@@ -4,6 +4,8 @@ const paystack = require('../utils/paystack');
 const { DEPOSIT_FEE_PERCENT, WITHDRAWAL_FEE_FLAT } = require('../config/fees');
 const { isValidAmount, MAX_TRANSACTION_AMOUNT, clampInt } = require('../utils/validators');
 const { readIdempotencyKey, findByIdempotencyKey, isIdempotencyConflict } = require('../utils/idempotency');
+const { sendSms } = require('../utils/sms');
+const { OTP_VALIDITY_MS, generateOtp } = require('../utils/otp');
 const logger = require('../utils/logger');
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
@@ -131,10 +133,12 @@ const initializeDeposit = async (req, res) => {
 };
 
 /**
- * Withdraw from the caller's Personal Susu vault to their registered MoMo wallet
+ * Request a withdrawal from the caller's Personal Susu vault — step 1 of 2. Validates the
+ * amount and current balance, then sends an OTP that must be confirmed via confirmWithdrawal
+ * before any money actually moves. No balance is reserved and no transaction is recorded yet.
  * POST /api/v1/vaults/personal/withdraw
  */
-const withdraw = async (req, res) => {
+const requestWithdrawal = async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount } = req.body;
@@ -151,6 +155,65 @@ const withdraw = async (req, res) => {
       });
     }
 
+    // Read-only check — not locked/reserved here. The balance is re-checked (and actually
+    // reserved) inside confirmWithdrawal's own DB transaction, since it can legitimately
+    // change (or the OTP might never be confirmed at all) between this request and that one.
+    const vaultResult = await db.query(
+      `SELECT v.id AS vault_id, vm.contributed_amount AS balance, u.phone_number
+       FROM vaults v
+       JOIN vault_members vm ON vm.vault_id = v.id AND vm.user_id = $1
+       JOIN users u ON u.id = $1
+       WHERE v.created_by = $1 AND v.v_type = 'personal'`,
+      [userId]
+    );
+    if (vaultResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'No personal vault found.' });
+    }
+    const { balance, phone_number: phone } = vaultResult.rows[0];
+    if (requestedAmount > Number(balance)) {
+      return res.status(400).json({ success: false, message: 'Withdrawal exceeds available balance.' });
+    }
+
+    const otp = generateOtp();
+    const otpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
+
+    await db.query(
+      `UPDATE users SET withdrawal_otp = $1, withdrawal_otp_expires = $2, withdrawal_pending_amount = $3 WHERE id = $4`,
+      [otp, otpExpiresAt, requestedAmount, userId]
+    );
+
+    const smsMessage = `Your SieSika withdrawal confirmation code is: ${otp}. Confirms a GH₵${requestedAmount.toFixed(2)} withdrawal. It expires in 15 minutes. Do not share this code with anyone.`;
+    const sandboxed = await sendSms(req.log, phone, smsMessage);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Enter the code sent to your phone to confirm this withdrawal.',
+      data: {
+        amount: requestedAmount,
+        ...(sandboxed ? { sandbox_otp: otp } : {}),
+      },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Request Withdrawal Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Confirm a previously requested withdrawal — step 2 of 2. Validates the OTP, then performs
+ * the actual reserve-then-refund-on-failure flow against the *server-stored* pending amount
+ * (never a client-supplied one, so a tampered/replayed amount can't slip through).
+ * POST /api/v1/vaults/personal/withdraw/confirm
+ */
+const confirmWithdrawal = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { otp } = req.body;
+
+    if (!otp) {
+      return res.status(400).json({ success: false, message: 'OTP is required.' });
+    }
+
     const { key: idempotencyKey, error: idempotencyError } = readIdempotencyKey(req);
     if (idempotencyError) {
       return res.status(400).json({ success: false, message: idempotencyError });
@@ -163,10 +226,28 @@ const withdraw = async (req, res) => {
     }
 
     const userResult = await db.query(
-      `SELECT full_name, phone_number, momo_network FROM users WHERE id = $1`,
+      `SELECT full_name, phone_number, momo_network, withdrawal_otp, withdrawal_otp_expires, withdrawal_pending_amount
+       FROM users WHERE id = $1`,
       [userId]
     );
     const user = userResult.rows[0];
+
+    if (!user.withdrawal_otp || user.withdrawal_otp !== otp.trim().toUpperCase()) {
+      return res.status(400).json({ success: false, message: 'Invalid or incorrect withdrawal code.' });
+    }
+    if (new Date() > new Date(user.withdrawal_otp_expires)) {
+      return res.status(400).json({ success: false, message: 'Withdrawal code has expired. Request a new one.' });
+    }
+
+    const requestedAmount = Number(user.withdrawal_pending_amount);
+
+    // Single-use: clear immediately so the same code can't confirm a second withdrawal, and a
+    // replayed confirm call cleanly 400s ("Invalid or incorrect withdrawal code") instead of
+    // withdrawing twice.
+    await db.query(
+      `UPDATE users SET withdrawal_otp = NULL, withdrawal_otp_expires = NULL, withdrawal_pending_amount = NULL WHERE id = $1`,
+      [userId]
+    );
 
     const reference = `WD-${crypto.randomUUID()}`;
     let vaultId;
@@ -271,6 +352,19 @@ const withdraw = async (req, res) => {
         { gatewayStatus: transferResponse.status, gateway: transferResponse.data },
         'Paystack Initiate Transfer Failed'
       );
+
+      // Insufficient Paystack Balance is a temporary liquidity problem, not a permanently
+      // invalid transfer — refunding it would undo a withdrawal the platform still owes the
+      // user. Leave it reserved and pending; the payout-retry cron will pick it up (matched
+      // by status='pending' AND gateway_transfer_code IS NULL) once the balance recovers.
+      if (paystack.isInsufficientBalance(transferResponse.data)) {
+        return res.status(200).json({
+          success: true,
+          message: 'Withdrawal accepted and queued — funds are temporarily unavailable at the gateway and will pay out automatically once available.',
+          data: { reference, requested_amount: requestedAmount, gateway_fee: WITHDRAWAL_FEE_FLAT, net_payout: netPayout, queued: true },
+        });
+      }
+
       await refundFailedDebit(reference, requestedAmount, vaultId, userId, transferResponse.data && transferResponse.data.message);
       return res.status(502).json({
         success: false,
@@ -278,6 +372,11 @@ const withdraw = async (req, res) => {
         gateway: transferResponse.data,
       });
     }
+
+    await db.query(
+      `UPDATE transactions SET gateway_transfer_code = $1 WHERE gateway_reference = $2`,
+      [transferResponse.data.data && transferResponse.data.data.transfer_code, reference]
+    );
 
     return res.status(200).json({
       success: true,
@@ -291,7 +390,7 @@ const withdraw = async (req, res) => {
       },
     });
   } catch (error) {
-    req.log.error({ err: error }, 'Withdraw Error');
+    req.log.error({ err: error }, 'Confirm Withdrawal Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -482,4 +581,4 @@ const listTransactions = async (req, res) => {
   }
 };
 
-module.exports = { initializeDeposit, withdraw, paystackWebhook, listTransactions, refundFailedDebit };
+module.exports = { initializeDeposit, requestWithdrawal, confirmWithdrawal, paystackWebhook, listTransactions, refundFailedDebit };

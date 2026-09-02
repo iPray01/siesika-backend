@@ -1,6 +1,5 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
 const db = require('../config/db');
 const {
   isValidPhoneNumber,
@@ -15,9 +14,8 @@ const {
   MAX_EMAIL_LENGTH,
 } = require('../utils/validators');
 const { sendSms } = require('../utils/sms');
-
-const OTP_VALIDITY_MS = 15 * 60 * 1000; // 15 minutes, matches the existing password-reset OTP window
-const generateOtp = () => crypto.randomBytes(3).toString('hex').toUpperCase(); // 6-char alphanumeric, e.g. "7F3D9A"
+const { sendEmail } = require('../utils/email');
+const { OTP_VALIDITY_MS, generateOtp } = require('../utils/otp');
 
 const signToken = (user) =>
   jwt.sign(
@@ -94,12 +92,14 @@ const register = async (req, res) => {
 
     const otp = generateOtp();
     const otpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
+    const emailOtp = generateOtp();
+    const emailOtpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
 
     const result = await db.query(
-      `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires)
-       VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8)
-       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, token_version, created_at`,
-      [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt]
+      `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires, email_otp, email_otp_expires)
+       VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8, $9, $10)
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, token_version, created_at`,
+      [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt, emailOtp, emailOtpExpiresAt]
     );
 
     const newUser = result.rows[0];
@@ -109,15 +109,21 @@ const register = async (req, res) => {
     const smsMessage = `Your SieSika verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
     const sandboxed = await sendSms(req.log, trimmedPhone, smsMessage);
 
+    // Email verification is optional — it never blocks login (unlike phone_verified) — so a
+    // failure here must never fail registration itself. Same sandbox convention as SMS.
+    const emailMessage = `Your SieSika email verification code is: ${emailOtp}. It expires in 15 minutes. Do not share this code with anyone.`;
+    const emailSandboxed = await sendEmail(req.log, trimmedEmail, 'Verify your SieSika email', emailMessage);
+
     return res.status(201).json({
       success: true,
       message: 'Registered. Enter the verification code sent to your phone to activate your account.',
       data: {
         user: newUser,
         token,
-        // Dev-only convenience: no real SMS was sent, so the OTP is otherwise only visible
-        // in server logs or the DB. Never present once SMS_SANDBOX_MODE is off.
+        // Dev-only convenience: no real SMS/email was sent, so the OTP is otherwise only
+        // visible in server logs or the DB. Never present once the respective sandbox mode is off.
         ...(sandboxed ? { sandbox_otp: otp } : {}),
+        ...(emailSandboxed ? { sandbox_email_otp: emailOtp } : {}),
       },
     });
   } catch (error) {
@@ -219,6 +225,83 @@ const resendRegistrationOtp = async (req, res) => {
 };
 
 /**
+ * Verify the OTP sent to the caller's own email. Bearer-token protected (unlike the phone
+ * verification pair, which is public) — every path that sets an email OTP already runs for an
+ * authenticated caller (registration returns a token immediately; a later email change happens
+ * via updateMe, itself authenticated), so there's no need to look the user up by email/phone.
+ * Purely informational: email_verified never gates login, unlike phone_verified.
+ * POST /api/v1/auth/verify-email
+ */
+const verifyEmail = async (req, res) => {
+  try {
+    const { otp } = req.body;
+    if (!otp) {
+      return res.status(400).json({ success: false, message: 'OTP is required.' });
+    }
+
+    const result = await db.query(
+      `SELECT email_otp_expires FROM users WHERE id = $1 AND email_otp = $2`,
+      [req.user.id, otp.trim().toUpperCase()]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'Invalid or incorrect verification code.' });
+    }
+    if (new Date() > new Date(result.rows[0].email_otp_expires)) {
+      return res.status(400).json({ success: false, message: 'Verification code has expired. Request a new one.' });
+    }
+
+    await db.query(
+      `UPDATE users SET email_verified = TRUE, email_otp = NULL, email_otp_expires = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [req.user.id]
+    );
+
+    return res.status(200).json({ success: true, message: 'Email verified.' });
+  } catch (error) {
+    req.log.error({ err: error }, 'Verify Email Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Resend the email verification OTP for the caller's own account.
+ * POST /api/v1/auth/verify-email/resend
+ */
+const resendEmailOtp = async (req, res) => {
+  try {
+    const result = await db.query(`SELECT email, email_verified FROM users WHERE id = $1`, [req.user.id]);
+    const user = result.rows[0];
+
+    if (!user.email) {
+      return res.status(400).json({ success: false, message: 'No email is set on this account.' });
+    }
+    if (user.email_verified) {
+      return res.status(400).json({ success: false, message: 'Email is already verified.' });
+    }
+
+    const otp = generateOtp();
+    const otpExpiresAt = new Date(Date.now() + OTP_VALIDITY_MS);
+
+    await db.query(
+      `UPDATE users SET email_otp = $1, email_otp_expires = $2 WHERE id = $3`,
+      [otp, otpExpiresAt, req.user.id]
+    );
+
+    const emailMessage = `Your SieSika email verification code is: ${otp}. It expires in 15 minutes. Do not share this code with anyone.`;
+    const sandboxed = await sendEmail(req.log, user.email, 'Verify your SieSika email', emailMessage);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Verification code resent.',
+      ...(sandboxed ? { data: { sandbox_email_otp: otp } } : {}),
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Resend Email OTP Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
  * Authenticate existing user
  * POST /api/v1/auth/login
  */
@@ -234,7 +317,7 @@ const login = async (req, res) => {
     }
 
     const result = await db.query(
-      `SELECT id, full_name, username, email, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, phone_verified, token_version
+      `SELECT id, full_name, username, email, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, phone_verified, email_verified, token_version
        FROM users
        WHERE phone_number = $1`,
       [phone_number.trim()]
@@ -302,7 +385,7 @@ const login = async (req, res) => {
 const getMe = async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, created_at, updated_at
+      `SELECT id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, created_at, updated_at
        FROM users
        WHERE id = $1`,
       [req.user.id]
@@ -386,12 +469,13 @@ const updateMe = async (req, res) => {
            email = COALESCE($3, email),
            momo_network = COALESCE($4, momo_network),
            phone_number = COALESCE($5, phone_number),
-           -- Changing the phone number means the new one hasn't been proven yet — never
-           -- silently keep it marked verified for a number ownership was never shown for.
+           -- Changing the phone/email means the new one hasn't been proven yet — never
+           -- silently keep it marked verified for a value ownership was never shown for.
            phone_verified = CASE WHEN $5::VARCHAR IS NOT NULL THEN FALSE ELSE phone_verified END,
+           email_verified = CASE WHEN $3::VARCHAR IS NOT NULL THEN FALSE ELSE email_verified END,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $6
-       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, updated_at`,
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, updated_at`,
       [
         full_name ? full_name.trim() : null,
         trimmedUsername,
@@ -532,6 +616,8 @@ module.exports = {
   register,
   verifyRegistrationOtp,
   resendRegistrationOtp,
+  verifyEmail,
+  resendEmailOtp,
   login,
   getMe,
   updateMe,

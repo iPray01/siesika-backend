@@ -51,9 +51,27 @@ const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
   .map((origin) => origin.trim())
   .filter(Boolean);
 
-// No CORS_ALLOWED_ORIGINS set: reflect the request origin (permissive, fine for local
-// dev). Set it in production to restrict cross-origin requests to your actual frontend(s).
-app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : true }));
+// A local frontend dev server's port isn't stable — Vite (and most dev servers) silently
+// picks the next free port when the default is busy, which kept breaking CORS in
+// production every time it shifted (CORS_ALLOWED_ORIGINS listing one specific port,
+// then needing a manual update + redeploy whenever the actual port changed). Any
+// http://localhost:<port> or http://127.0.0.1:<port> origin is now always allowed,
+// regardless of port — CORS_ALLOWED_ORIGINS is still what restricts real deployed
+// origins (e.g. https://siesika-admin.vercel.app) in production.
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1):\d+$/;
+
+const corsOriginCheck = (origin, callback) => {
+  // No Origin header at all (curl, server-to-server calls, same-origin requests) isn't a
+  // CORS request in the first place — nothing to check.
+  if (!origin) return callback(null, true);
+  if (LOCALHOST_ORIGIN_RE.test(origin)) return callback(null, true);
+  // No CORS_ALLOWED_ORIGINS set: reflect the request origin (permissive, fine for local
+  // dev). Set it in production to restrict cross-origin requests to your actual frontend(s).
+  if (allowedOrigins.length === 0) return callback(null, true);
+  return callback(null, allowedOrigins.includes(origin));
+};
+
+app.use(cors({ origin: corsOriginCheck }));
 
 // Brand assets (favicon, header logo) for the /api/v1 reference page. Vercel also serves
 // `public/` automatically as static files outside the serverless function, but that never
@@ -142,7 +160,7 @@ app.get('/api/v1', (req, res) => {
           method: 'POST',
           path: '/auth/register',
           auth: 'Public',
-          description: 'Register a new user. Account is created with is_approved = false and phone_verified = false — a 6-character OTP is sent by SMS (or logged, and returned as data.sandbox_otp, in SMS_SANDBOX_MODE) and must be confirmed before login works.',
+          description: 'Register a new user. Account is created with is_approved = false, phone_verified = false, and email_verified = false. A phone OTP is sent by SMS (data.sandbox_otp in SMS_SANDBOX_MODE) and must be confirmed before login works; an email OTP is also sent (data.sandbox_email_otp in EMAIL_SANDBOX_MODE) but is optional — it never blocks login.',
           body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', phone_number: '0551234567', momo_network: 'MTN', password: 'SecurePass123' },
         },
         {
@@ -158,6 +176,20 @@ app.get('/api/v1', (req, res) => {
           auth: 'Public',
           description: 'Issue a fresh registration OTP for an account that has not yet verified its phone. Returned as data.sandbox_otp in SMS_SANDBOX_MODE.',
           body: { phone_number: '0551234567' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/verify-email',
+          auth: 'Bearer Token',
+          description: 'Confirm the OTP sent to the caller’s own email, setting email_verified = true. Optional — never blocks login, unlike phone verification.',
+          body: { otp: '7F3D9A' },
+        },
+        {
+          method: 'POST',
+          path: '/auth/verify-email/resend',
+          auth: 'Bearer Token',
+          description: 'Issue a fresh email verification OTP for the caller’s own account. Returned as data.sandbox_email_otp in EMAIL_SANDBOX_MODE.',
+          body: null,
         },
         {
           method: 'POST',
@@ -204,7 +236,7 @@ app.get('/api/v1', (req, res) => {
           method: 'PUT',
           path: '/users/me',
           auth: 'Bearer Token',
-          description: 'Update the authenticated user’s profile. All fields optional — provide at least one. Changing phone_number resets phone_verified to false, requiring re-verification.',
+          description: 'Update the authenticated user’s profile. All fields optional — provide at least one. Changing phone_number resets phone_verified to false; changing email resets email_verified to false. Both require re-verification via their respective OTP endpoints.',
           body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', momo_network: 'VODAFONE', phone_number: '0551234567' },
         },
       ],
@@ -232,7 +264,7 @@ app.get('/api/v1', (req, res) => {
           method: 'GET',
           path: '/admin/platform-metrics',
           auth: 'Super Admin',
-          description: 'Global stats: vault counts by type, total system liquidity, user counts, processed transaction volume, and fees collected.',
+          description: 'Global stats: vault counts by type, total system liquidity, user counts, processed transaction volume, and fees collected. Volume/fees are cumulative all-time totals split by transaction type — not a balance, and not directly comparable to total_system_liquidity (a point-in-time snapshot).',
           body: null,
         },
         {
@@ -250,6 +282,14 @@ app.get('/api/v1', (req, res) => {
           description: 'Freeze or unfreeze an account. A suspended user is blocked from every authenticated route by verifyToken — including all deposits, withdrawals, and transfers.',
           body: { is_suspended: true },
           note: 'Replace :id with a real user id. You cannot suspend your own account.',
+        },
+        {
+          method: 'GET',
+          path: '/admin/transactions',
+          auth: 'Super Admin',
+          description: 'Full transaction history across every user — all statuses, no live gateway lookup (see /admin/transactions/failed for that).',
+          body: null,
+          note: 'Optional query params: q (name/phone), status (pending/success/failed), tx_type (momo_deposit/momo_withdrawal/internal_transfer/final_payout), limit (max 100), offset.',
         },
         {
           method: 'GET',
@@ -284,8 +324,16 @@ app.get('/api/v1', (req, res) => {
           method: 'POST',
           path: '/vaults/personal/withdraw',
           auth: 'Bearer Token',
-          description: 'Withdraw from the vault to the caller’s registered MoMo wallet. A flat GH₵1.00 gateway fee is deducted from the payout; the requested amount is reserved from the vault balance immediately and refunded automatically if the gateway transfer fails.',
+          description: 'Step 1 of 2: request a withdrawal. Validates the amount against the current balance and sends an OTP — no money moves yet. Confirm with /vaults/personal/withdraw/confirm.',
           body: { amount: 100 },
+          note: 'Requires admin approval (is_approved = true). Returns data.sandbox_otp in SMS_SANDBOX_MODE.',
+        },
+        {
+          method: 'POST',
+          path: '/vaults/personal/withdraw/confirm',
+          auth: 'Bearer Token',
+          description: 'Step 2 of 2: confirm the OTP and execute the withdrawal to the caller’s registered MoMo wallet, using the amount from the matching request (not a client-supplied one). A flat GH₵1.00 gateway fee is deducted from the payout; the amount is reserved from the vault balance and refunded automatically if the gateway transfer fails. The OTP is single-use.',
+          body: { otp: '7F3D9A' },
           note: 'Requires admin approval (is_approved = true). Optional Idempotency-Key header — a retried request with the same key returns the original result instead of withdrawing twice.',
         },
       ],
@@ -395,6 +443,13 @@ app.get('/api/v1', (req, res) => {
           path: '/cron/vault-payouts',
           auth: 'Vercel Cron Secret',
           description: 'Finds vaults past their maturity date with no payout processed yet, reserves each eligible active member’s balance (minus the GH₵1.00 fee), and triggers one Paystack bulk transfer. Idempotent per vault — a vault with any existing final_payout transaction is skipped on future runs. Final success/failure is reconciled later via the Paystack webhook, never marked complete just because the cron ran.',
+          body: null,
+        },
+        {
+          method: 'GET',
+          path: '/cron/retry-payouts',
+          auth: 'Vercel Cron Secret',
+          description: 'Retries any withdrawal or maturity payout Paystack rejected with insufficient_balance (a temporary Paystack Balance shortfall, not a permanent failure) — reusing the original reference, since nothing was ever accepted at Paystack the first time. Succeeds → recorded and settles via the usual webhook. Still short on balance → left for the next run. Any other failure this time → refunded, same as a first-attempt permanent failure.',
           body: null,
         },
       ],
