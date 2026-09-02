@@ -22,11 +22,17 @@ CREATE TABLE users (
     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
     is_approved BOOLEAN NOT NULL DEFAULT FALSE,
     phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
     token_version INTEGER NOT NULL DEFAULT 1,
     reset_otp VARCHAR(6),
     reset_otp_expires TIMESTAMP WITH TIME ZONE,
     registration_otp VARCHAR(6),
     registration_otp_expires TIMESTAMP WITH TIME ZONE,
+    email_otp VARCHAR(6),
+    email_otp_expires TIMESTAMP WITH TIME ZONE,
+    withdrawal_otp VARCHAR(6),
+    withdrawal_otp_expires TIMESTAMP WITH TIME ZONE,
+    withdrawal_pending_amount NUMERIC(12, 2),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -67,6 +73,11 @@ CREATE TABLE transactions (
     gateway_reference VARCHAR(100) UNIQUE,
     failure_reason TEXT,
     idempotency_key VARCHAR(100),
+    -- Set only once Paystack actually accepts a transfer (returns a transfer_code) for a
+    -- momo_withdrawal/final_payout. NULL + status='pending' means Paystack rejected the
+    -- transfer outright (e.g. insufficient_balance) and nothing is in flight on their side —
+    -- exactly the set the payout-retry cron targets. See controllers/cronController.js.
+    gateway_transfer_code VARCHAR(100),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 

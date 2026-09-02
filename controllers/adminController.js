@@ -70,8 +70,8 @@ const getPlatformMetrics = async (req, res) => {
          FROM users`
       ),
       db.query(
-        `SELECT COALESCE(SUM(amount), 0) AS volume, COALESCE(SUM(gateway_fee), 0) AS fees
-         FROM transactions WHERE status = 'success'`
+        `SELECT tx_type, COALESCE(SUM(amount), 0) AS volume, COALESCE(SUM(gateway_fee), 0) AS fees
+         FROM transactions WHERE status = 'success' GROUP BY tx_type`
       ),
     ]);
 
@@ -79,6 +79,24 @@ const getPlatformMetrics = async (req, res) => {
       acc[row.v_type] = Number(row.count);
       return acc;
     }, { personal: 0, group: 0 });
+
+    // Cumulative, all-time totals across every successful transaction — NOT a balance.
+    // Unlike total_system_liquidity (a point-in-time snapshot of what's currently in vaults),
+    // this only ever grows: a withdrawal decreases liquidity but still adds its amount here,
+    // and an internal transfer (net-zero to liquidity) still counts as volume moved. Split by
+    // tx_type so "why does volume exceed liquidity" is answerable from the response itself
+    // instead of requiring a raw SQL query — found as a real point of confusion reading the
+    // admin dashboard once transactions of every type had actually occurred.
+    const volumeByType = { momo_deposit: 0, momo_withdrawal: 0, internal_transfer: 0, final_payout: 0 };
+    const feesByType = { momo_deposit: 0, momo_withdrawal: 0, internal_transfer: 0, final_payout: 0 };
+    let totalVolume = 0;
+    let totalFees = 0;
+    for (const row of processedVolume.rows) {
+      volumeByType[row.tx_type] = Number(row.volume);
+      feesByType[row.tx_type] = Number(row.fees);
+      totalVolume += Number(row.volume);
+      totalFees += Number(row.fees);
+    }
 
     return res.status(200).json({
       success: true,
@@ -90,8 +108,8 @@ const getPlatformMetrics = async (req, res) => {
           approved: Number(userCounts.rows[0].approved),
           suspended: Number(userCounts.rows[0].suspended),
         },
-        processed_transaction_volume: processedVolume.rows[0].volume,
-        fees_collected: processedVolume.rows[0].fees,
+        processed_transaction_volume: { total: totalVolume, by_type: volumeByType },
+        fees_collected: { total: totalFees, by_type: feesByType },
       },
     });
   } catch (error) {
@@ -219,6 +237,68 @@ const fetchLiveGatewayStatus = async (tx) => {
 };
 
 /**
+ * Full transaction history across every user, for audit — unlike listFailedTransactions
+ * this includes 'success' rows too and never does a live Paystack lookup (that's specifically
+ * a reconciliation aid for pending/failed rows; doing it here as well would mean an unbounded
+ * number of gateway calls against a long, mostly-settled history for no diagnostic benefit).
+ * GET /api/v1/admin/transactions
+ */
+const listAllTransactions = async (req, res) => {
+  try {
+    const { q, status, tx_type } = req.query;
+    const limit = clampInt(req.query.limit, { min: 1, max: 100, fallback: 50 });
+    const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+
+    const conditions = [];
+    const params = [];
+
+    if (q) {
+      params.push(`%${q}%`);
+      conditions.push(`(u.full_name ILIKE $${params.length} OR u.phone_number ILIKE $${params.length})`);
+    }
+    if (status && ['pending', 'success', 'failed'].includes(status)) {
+      params.push(status);
+      conditions.push(`t.status = $${params.length}`);
+    }
+    if (tx_type && ['momo_deposit', 'momo_withdrawal', 'internal_transfer', 'final_payout'].includes(tx_type)) {
+      params.push(tx_type);
+      conditions.push(`t.tx_type = $${params.length}`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    params.push(limit);
+    params.push(offset);
+
+    const result = await db.query(
+      `SELECT t.id, t.user_id, u.full_name, u.phone_number,
+              t.source_vault_id, t.destination_vault_id, t.amount, t.gateway_fee,
+              t.tx_type, t.status, t.gateway_reference, t.failure_reason, t.created_at
+       FROM transactions t
+       JOIN users u ON u.id = t.user_id
+       ${whereClause}
+       ORDER BY t.created_at DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+
+    const countResult = await db.query(
+      `SELECT COUNT(*) AS total FROM transactions t JOIN users u ON u.id = t.user_id ${whereClause}`,
+      params.slice(0, params.length - 2)
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows,
+      pagination: { total: Number(countResult.rows[0].total), limit, offset },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'List All Transactions Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
  * Failed/unconfirmed transactions for audit and reconciliation. Enriches each row (current
  * page only) with a live Paystack lookup, independent of whether our webhook ever arrived —
  * this is the "gateway/webhook timeout diagnostics" deliverable.
@@ -267,5 +347,6 @@ module.exports = {
   getPlatformMetrics,
   listUsers,
   suspendUser,
+  listAllTransactions,
   listFailedTransactions,
 };

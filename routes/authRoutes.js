@@ -5,6 +5,8 @@ const {
   register,
   verifyRegistrationOtp,
   resendRegistrationOtp,
+  verifyEmail,
+  resendEmailOtp,
   login,
   forgotPassword,
   resetPassword,
@@ -22,7 +24,11 @@ router.post('/login', authLimiter, login);
 router.post('/forgot-password', authLimiter, forgotPassword);
 router.post('/reset-password', authLimiter, resetPassword);
 
-// --- Authenticated Session Route ---
+// --- Authenticated Session Routes ---
 router.post('/logout', verifyToken, logout);
+// Bearer-token protected (unlike the phone-verification pair) — every caller already has a
+// session by the time an email OTP exists (registration issues a token immediately).
+router.post('/verify-email', authLimiter, verifyToken, verifyEmail);
+router.post('/verify-email/resend', authLimiter, verifyToken, resendEmailOtp);
 
 module.exports = router;

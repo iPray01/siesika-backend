@@ -7,6 +7,7 @@ const {
   getPlatformMetrics,
   listUsers,
   suspendUser,
+  listAllTransactions,
   listFailedTransactions,
 } = require('../controllers/adminController');
 const { verifyToken, requireSuperAdmin, requireAdminStaff } = require('../middleware/auth');
@@ -19,6 +20,7 @@ router.patch('/users/:id/approve', verifyToken, requireSuperAdmin, approveUser);
 router.get('/platform-metrics', verifyToken, requireSuperAdmin, getPlatformMetrics);
 router.get('/users', verifyToken, requireAdminStaff, listUsers);
 router.patch('/users/:id/suspend', verifyToken, requireSuperAdmin, suspendUser);
+router.get('/transactions', verifyToken, requireSuperAdmin, listAllTransactions);
 router.get('/transactions/failed', verifyToken, requireSuperAdmin, listFailedTransactions);
 
 module.exports = router;

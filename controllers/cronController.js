@@ -125,7 +125,20 @@ const processVaultPayouts = async (req, res) => {
         { gatewayStatus: bulkResponse.status, gateway: bulkResponse.data },
         'Paystack Initiate Bulk Transfer Failed'
       );
-      // The gateway rejected the whole batch — refund every reservation that made it this far.
+
+      // Insufficient Paystack Balance is a temporary liquidity problem, not a permanently
+      // invalid batch — refunding would undo payouts the platform still owes. Leave every
+      // reservation as-is (pending, gateway_transfer_code still NULL); the payout-retry cron
+      // targets exactly that set once the balance recovers.
+      if (paystack.isInsufficientBalance(bulkResponse.data)) {
+        return res.status(200).json({
+          success: true,
+          message: 'Maturity payouts queued but temporarily unavailable at the gateway — will pay out automatically once available.',
+          data: { queued: queued.length, bulk_queued_pending_retry: bulkTransfers.length, recipient_failures: recipientFailures },
+        });
+      }
+
+      // Any other rejection is treated as permanent — refund every reservation that made it this far.
       for (const t of bulkTransfers) {
         const q = queued.find((item) => item.reference === t.reference);
         await refundFailedDebit(t.reference, q.balance, q.vault_id, q.user_id, bulkResponse.data && bulkResponse.data.message);
@@ -137,6 +150,15 @@ const processVaultPayouts = async (req, res) => {
       });
     }
 
+    // Record each accepted transfer's code — this is what tells the payout-retry cron a
+    // transfer is genuinely in flight at Paystack and must not be retried.
+    for (const item of bulkResponse.data.data || []) {
+      await db.query(
+        `UPDATE transactions SET gateway_transfer_code = $1 WHERE gateway_reference = $2`,
+        [item.transfer_code, item.reference]
+      );
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Maturity payouts queued. Final status reconciles via the Paystack webhook.',
@@ -144,7 +166,9 @@ const processVaultPayouts = async (req, res) => {
         queued: queued.length,
         bulk_transferred: bulkTransfers.length,
         recipient_failures: recipientFailures,
-        gateway_status: bulkResponse.data.data && bulkResponse.data.data.status,
+        // /transfer/bulk's data is an array (one entry per transfer), unlike the single
+        // /transfer endpoint's object — bug found while adding the retry cron above.
+        gateway_statuses: (bulkResponse.data.data || []).map((item) => ({ reference: item.reference, status: item.status })),
       },
     });
   } catch (error) {
@@ -153,4 +177,91 @@ const processVaultPayouts = async (req, res) => {
   }
 };
 
-module.exports = { processVaultPayouts };
+/**
+ * Retry momo_withdrawal/final_payout transactions Paystack rejected outright for
+ * insufficient_balance — status='pending' with gateway_transfer_code IS NULL means nothing
+ * was ever accepted at Paystack, so retrying with the same gateway_reference is safe: no
+ * duplicate-payout risk, since Paystack never created a transfer for it the first time.
+ * A transaction is left untouched (retried again next run) if it's still insufficient_balance,
+ * refunded if it now fails for a different, permanent reason, and has its
+ * gateway_transfer_code recorded (still pending, awaiting the usual webhook) if it succeeds.
+ * GET /api/v1/cron/retry-payouts
+ */
+const retryPendingPayouts = async (req, res) => {
+  try {
+    const pendingResult = await db.query(
+      `SELECT t.id, t.user_id, t.source_vault_id, t.amount, t.gateway_fee, t.gateway_reference,
+              u.full_name, u.phone_number, u.momo_network
+       FROM transactions t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.tx_type IN ('momo_withdrawal', 'final_payout')
+         AND t.status = 'pending'
+         AND t.gateway_transfer_code IS NULL`
+    );
+
+    if (pendingResult.rows.length === 0) {
+      return res.status(200).json({ success: true, message: 'No payouts awaiting retry.', data: { retried: 0 } });
+    }
+
+    let succeeded = 0;
+    let stillInsufficientBalance = 0;
+    let refunded = 0;
+
+    for (const tx of pendingResult.rows) {
+      const recipientResponse = await paystack.createTransferRecipient({
+        name: tx.full_name,
+        phone: tx.phone_number,
+        momoNetwork: tx.momo_network,
+      });
+
+      if (!recipientResponse.ok) {
+        req.log.error(
+          { userId: tx.user_id, gatewayStatus: recipientResponse.status, gateway: recipientResponse.data },
+          'Paystack Create Transfer Recipient Failed (payout retry)'
+        );
+        await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, recipientResponse.data && recipientResponse.data.message);
+        refunded += 1;
+        continue;
+      }
+
+      const netPayout = round2(Number(tx.amount) - Number(tx.gateway_fee));
+      const transferResponse = await paystack.initiateTransfer({
+        amountCedis: netPayout,
+        recipientCode: recipientResponse.data.data.recipient_code,
+        reference: tx.gateway_reference,
+        reason: 'SieSika payout retry',
+      });
+
+      if (!transferResponse.ok) {
+        if (paystack.isInsufficientBalance(transferResponse.data)) {
+          stillInsufficientBalance += 1;
+          continue;
+        }
+        req.log.error(
+          { userId: tx.user_id, gatewayStatus: transferResponse.status, gateway: transferResponse.data },
+          'Paystack Retry Transfer Failed'
+        );
+        await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, transferResponse.data && transferResponse.data.message);
+        refunded += 1;
+        continue;
+      }
+
+      await db.query(
+        `UPDATE transactions SET gateway_transfer_code = $1 WHERE id = $2`,
+        [transferResponse.data.data && transferResponse.data.data.transfer_code, tx.id]
+      );
+      succeeded += 1;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Payout retry pass complete.',
+      data: { retried: pendingResult.rows.length, succeeded, still_insufficient_balance: stillInsufficientBalance, refunded },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Retry Pending Payouts Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+module.exports = { processVaultPayouts, retryPendingPayouts };

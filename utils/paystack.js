@@ -133,6 +133,15 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
   return crypto.timingSafeEqual(expectedBuf, receivedBuf);
 };
 
+// Paystack's stable error code for "the merchant's Paystack Balance is too low to cover
+// this transfer" — confirmed live against both /transfer and /transfer/bulk (2026-09-02),
+// same shape either way. A temporary liquidity problem, not a permanently invalid transfer
+// (bad recipient, invalid account, etc.), so it's handled differently: see the payout-retry
+// cron in controllers/cronController.js, which targets exactly this failure instead of
+// refunding it like every other transfer rejection.
+const isInsufficientBalance = (gatewayResponseData) =>
+  Boolean(gatewayResponseData && gatewayResponseData.code === 'insufficient_balance');
+
 module.exports = {
   toProviderCode,
   toBankCode,
@@ -144,4 +153,5 @@ module.exports = {
   verifyChargeStatus,
   verifyTransferStatus,
   verifyWebhookSignature,
+  isInsufficientBalance,
 };
