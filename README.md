@@ -131,8 +131,9 @@ Full spec: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_01_FOUNDATION_AUTH.md`
 | POST | `/api/v1/auth/logout` | Bearer token | Stateless logout acknowledgement |
 | GET | `/api/v1/users/me` | Bearer token | Fetch own profile |
 | PUT | `/api/v1/users/me` | Bearer token | Update own profile (including `username`/`email`) |
-| GET | `/api/v1/admin/users/pending` | Super Admin | List users awaiting approval |
-| PATCH | `/api/v1/admin/users/:id/approve` | Super Admin | Approve a user to unlock transacting |
+| GET | `/api/v1/admin/users/pending` | Super Admin | List users awaiting a decision (excludes approved/rejected) |
+| PATCH | `/api/v1/admin/users/:id/approve` | Super Admin | Approve a user to unlock transacting; clears any prior rejection |
+| PATCH | `/api/v1/admin/users/:id/reject` | Super Admin | Reject a user; doesn't block login, reversible via approve |
 
 The last two admin endpoints are a deliberate, minimal exception pulled forward from Sprint 05 — see the note in `SPRINT_01_FOUNDATION_AUTH.md`.
 
@@ -301,6 +302,7 @@ A system-wide review after Sprint 05 (all V1.1 sprints implemented) surfaced ite
 - ~~No email verification.~~ Added explicitly, alongside the existing phone OTP. Deliberately asymmetric: `email_verified` is purely informational and never gates login (unlike `phone_verified`), since email is easier to mistype/abandon than a phone number tied to the MoMo account itself. Fixed — `register` now also sends an email OTP (`utils/email.js`, via Resend, same `EMAIL_SANDBOX_MODE` dev-safety convention as SMS); new `POST /auth/verify-email` / `POST /auth/verify-email/resend` (Bearer-token protected, act on the caller's own account — no public lookup needed, unlike the phone pair). `updateMe` resets `email_verified` on an email change, mirroring the existing `phone_verified` reset. Live-tested end-to-end. See `SPRINT_01_FOUNDATION_AUTH.md`.
 - ~~A real Resend API key was pasted into `.env.example`~~ — unlike `.env`, that file is tracked in git; the key was one `git add` away from being committed and exposed. Caught before it was ever committed (working-tree change only, so no rotation needed). Fixed — moved to `.env` (gitignored), restored the placeholder in `.env.example`.
 - ~~`CORS_ALLOWED_ORIGINS` had to list one exact local dev port, breaking every time the frontend dev server picked a different one~~ (a real production incident: `Access-Control-Allow-Origin: http://localhost:5175` sent back while the actual origin was `http://localhost:5173`, after Vite auto-picked a different port). Fixed — `api/index.js`'s CORS origin check now always allows any `http://localhost:<port>`/`http://127.0.0.1:<port>` origin regardless of port, independent of `CORS_ALLOWED_ORIGINS`, which now only needs real deployed frontend origins. Live-verified: an arbitrary unlisted local port is allowed, the configured production origin still works, and a genuinely unrelated origin is still correctly rejected.
+- ~~No way to reject a pending signup~~ — admin could only approve or leave it pending forever. Fixed — new `PATCH /admin/users/:id/reject`, a near-exact mirror of `approve` (`users.is_rejected` boolean, mutually exclusive and reversible with `is_approved`). Deliberately doesn't block login, matching how `is_approved` never did either — it's a signup-review decision, not an account freeze (`is_suspended` remains the right tool for that). `GET /admin/users/pending` now excludes rejected accounts; `GET /admin/users?is_rejected=true` finds them. Live-tested: reject removes a user from the pending list, approving a previously-rejected user correctly flips both flags back. See `SPRINT_01_FOUNDATION_AUTH.md`.
 
 **Open:**
 1. **Test coverage is a foundation, not exhaustive** — Paystack-calling code paths (deposit charge, withdrawal transfer, cron bulk payout) are still only verified manually against Paystack's real test API, not automated. See `tests/README.md` "What's not covered."

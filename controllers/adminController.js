@@ -4,15 +4,16 @@ const logger = require('../utils/logger');
 const { clampInt } = require('../utils/validators');
 
 /**
- * List users pending admin approval
+ * List users pending admin approval — a decision (approved or rejected) removes a user
+ * from this listing either way, so it only ever shows accounts still awaiting one.
  * GET /api/v1/admin/users/pending
  */
 const listPendingUsers = async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, created_at
+      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, created_at
        FROM users
-       WHERE is_approved = FALSE
+       WHERE is_approved = FALSE AND is_rejected = FALSE
        ORDER BY created_at ASC`
     );
 
@@ -24,7 +25,9 @@ const listPendingUsers = async (req, res) => {
 };
 
 /**
- * Approve a registered user so they can start transacting
+ * Approve a registered user so they can start transacting. Also clears is_rejected, in case
+ * a previously rejected account is being approved after a change of mind — approve/reject
+ * are meant to be mutually exclusive, reversible states.
  * PATCH /api/v1/admin/users/:id/approve
  */
 const approveUser = async (req, res) => {
@@ -33,9 +36,9 @@ const approveUser = async (req, res) => {
 
     const result = await db.query(
       `UPDATE users
-       SET is_approved = TRUE, updated_at = CURRENT_TIMESTAMP
+       SET is_approved = TRUE, is_rejected = FALSE, updated_at = CURRENT_TIMESTAMP
        WHERE id = $1
-       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, updated_at`,
+       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, updated_at`,
       [id]
     );
 
@@ -50,6 +53,40 @@ const approveUser = async (req, res) => {
     });
   } catch (error) {
     req.log.error({ err: error }, 'Approve User Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Reject a registered user's account. Mirrors approveUser exactly — flips the opposite
+ * flag, also mutually exclusive with is_approved. Unlike suspend, this doesn't block login
+ * (login was never gated by is_approved either) — it's a signup-review decision, not an
+ * account-in-good-standing freeze; a rejected user can still log in and see their status.
+ * PATCH /api/v1/admin/users/:id/reject
+ */
+const rejectUser = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const result = await db.query(
+      `UPDATE users
+       SET is_approved = FALSE, is_rejected = TRUE, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+       RETURNING id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, updated_at`,
+      [id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'User rejected.',
+      data: result.rows[0],
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Reject User Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -124,7 +161,7 @@ const getPlatformMetrics = async (req, res) => {
  */
 const listUsers = async (req, res) => {
   try {
-    const { q, is_suspended, is_approved, sys_role } = req.query;
+    const { q, is_suspended, is_approved, is_rejected, sys_role } = req.query;
     const limit = clampInt(req.query.limit, { min: 1, max: 200, fallback: 50 });
     const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
 
@@ -143,6 +180,10 @@ const listUsers = async (req, res) => {
       params.push(is_approved === 'true');
       conditions.push(`is_approved = $${params.length}`);
     }
+    if (is_rejected === 'true' || is_rejected === 'false') {
+      params.push(is_rejected === 'true');
+      conditions.push(`is_rejected = $${params.length}`);
+    }
     if (sys_role && ['user', 'super_admin', 'support_staff'].includes(sys_role)) {
       params.push(sys_role);
       conditions.push(`sys_role = $${params.length}`);
@@ -154,7 +195,7 @@ const listUsers = async (req, res) => {
     params.push(offset);
 
     const result = await db.query(
-      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, created_at
+      `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, created_at
        FROM users
        ${whereClause}
        ORDER BY created_at DESC
@@ -344,6 +385,7 @@ const listFailedTransactions = async (req, res) => {
 module.exports = {
   listPendingUsers,
   approveUser,
+  rejectUser,
   getPlatformMetrics,
   listUsers,
   suspendUser,

@@ -98,7 +98,7 @@ const register = async (req, res) => {
     const result = await db.query(
       `INSERT INTO users (full_name, username, email, phone_number, momo_network, password_hash, phone_verified, registration_otp, registration_otp_expires, email_otp, email_otp_expires)
        VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8, $9, $10)
-       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, token_version, created_at`,
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, token_version, created_at`,
       [full_name.trim(), trimmedUsername, trimmedEmail, trimmedPhone, momo_network.toUpperCase().trim(), password_hash, otp, otpExpiresAt, emailOtp, emailOtpExpiresAt]
     );
 
@@ -317,7 +317,7 @@ const login = async (req, res) => {
     }
 
     const result = await db.query(
-      `SELECT id, full_name, username, email, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, phone_verified, email_verified, token_version
+      `SELECT id, full_name, username, email, phone_number, momo_network, password_hash, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, token_version
        FROM users
        WHERE phone_number = $1`,
       [phone_number.trim()]
@@ -385,7 +385,7 @@ const login = async (req, res) => {
 const getMe = async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, created_at, updated_at
+      `SELECT id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, created_at, updated_at
        FROM users
        WHERE id = $1`,
       [req.user.id]
@@ -475,7 +475,7 @@ const updateMe = async (req, res) => {
            email_verified = CASE WHEN $3::VARCHAR IS NOT NULL THEN FALSE ELSE email_verified END,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $6
-       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, phone_verified, email_verified, updated_at`,
+       RETURNING id, full_name, username, email, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, phone_verified, email_verified, updated_at`,
       [
         full_name ? full_name.trim() : null,
         trimmedUsername,

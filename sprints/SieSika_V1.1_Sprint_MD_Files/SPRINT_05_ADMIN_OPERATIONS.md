@@ -4,7 +4,7 @@
 ### Objective
 Provide ArakNet Core staff with platform-level visibility, account controls, fraud/risk controls, escrow reconciliation support, and transaction diagnostics.
 
-> **Note:** `GET /api/v1/admin/users/pending` and `PATCH /api/v1/admin/users/:id/approve` already shipped in Sprint 01 as a minimal scope exception (the `is_approved` gate needed an admin action to lift it). Do not re-implement them here — this sprint covers the remaining admin surface only.
+> **Note:** `GET /api/v1/admin/users/pending`, `PATCH /api/v1/admin/users/:id/approve`, and `PATCH /api/v1/admin/users/:id/reject` already shipped in Sprint 01 as a minimal scope exception (the `is_approved` gate needed an admin action to lift it; reject was added later, alongside approve — see `SPRINT_01_FOUNDATION_AUTH.md`). Do not re-implement them here — this sprint covers the remaining admin surface only.
 
 ### Admin Deliverables
 - Global platform metrics.

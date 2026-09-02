@@ -4,6 +4,7 @@ const router = express.Router();
 const {
   listPendingUsers,
   approveUser,
+  rejectUser,
   getPlatformMetrics,
   listUsers,
   suspendUser,
@@ -15,6 +16,7 @@ const { verifyToken, requireSuperAdmin, requireAdminStaff } = require('../middle
 // --- Sprint 01 scope exception: minimal approval gate only. ---
 router.get('/users/pending', verifyToken, requireSuperAdmin, listPendingUsers);
 router.patch('/users/:id/approve', verifyToken, requireSuperAdmin, approveUser);
+router.patch('/users/:id/reject', verifyToken, requireSuperAdmin, rejectUser);
 
 // --- Sprint 05: platform operations & Super Admin controls ---
 router.get('/platform-metrics', verifyToken, requireSuperAdmin, getPlatformMetrics);

@@ -21,6 +21,7 @@ CREATE TABLE users (
     sys_role platform_role NOT NULL DEFAULT 'user',
     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
     is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    is_rejected BOOLEAN NOT NULL DEFAULT FALSE,
     phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
     email_verified BOOLEAN NOT NULL DEFAULT FALSE,
     token_version INTEGER NOT NULL DEFAULT 1,
