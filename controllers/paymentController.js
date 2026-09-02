@@ -581,4 +581,4 @@ const listTransactions = async (req, res) => {
   }
 };
 
-module.exports = { initializeDeposit, requestWithdrawal, confirmWithdrawal, paystackWebhook, listTransactions, refundFailedDebit };
+module.exports = { initializeDeposit, requestWithdrawal, confirmWithdrawal, paystackWebhook, listTransactions, refundFailedDebit, settleDeposit };
