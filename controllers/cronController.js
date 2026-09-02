@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const { WITHDRAWAL_FEE_FLAT } = require('../config/fees');
-const { refundFailedDebit } = require('./paymentController');
+const { refundFailedDebit, settleDeposit } = require('./paymentController');
 const logger = require('../utils/logger');
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
@@ -177,6 +177,60 @@ const processVaultPayouts = async (req, res) => {
   }
 };
 
+// A deposit becomes 'pending' the instant initializeDeposit fires the Paystack charge, and
+// is only ever moved out of that state by the Paystack webhook (see settleDeposit in
+// paymentController.js). If that webhook is never delivered — a wrong/misconfigured Webhook
+// URL in the Paystack dashboard, a dropped delivery, anything outside this codebase's own
+// control — the deposit sits 'pending' forever even though Paystack itself resolved it one
+// way or the other (confirmed live 2026-09-01, see the README's "Known Gaps" entry this
+// closes). This asks Paystack directly — the same live lookup admin's failed-transactions
+// view already does via verifyChargeStatus — and settles through the exact same
+// settleDeposit() the webhook itself uses, so it's equally idempotent and carries no
+// double-credit risk if the webhook shows up later anyway (settleDeposit only ever acts on
+// a transaction still 'pending').
+//
+// Only deposits older than 10 minutes are checked — comfortably longer than a webhook ever
+// legitimately takes to arrive, so this never races a delivery that's simply in flight.
+const reconcileStaleDeposits = async (req) => {
+  const staleResult = await db.query(
+    `SELECT gateway_reference FROM transactions
+     WHERE tx_type = 'momo_deposit' AND status = 'pending'
+       AND gateway_reference IS NOT NULL
+       AND created_at < NOW() - INTERVAL '10 minutes'`
+  );
+
+  let settledSuccess = 0;
+  let settledFailed = 0;
+  let stillPending = 0;
+
+  // Paystack's charge-verify status values that mean the charge is genuinely finished, one
+  // way or the other — anything else ('pending', 'ongoing', 'send_otp', ...) means the
+  // customer may still be completing the MoMo prompt, so it's left for the next run.
+  const RESOLVED_FAILED_CHARGE_STATUSES = ['failed', 'abandoned', 'reversed'];
+
+  for (const { gateway_reference: reference } of staleResult.rows) {
+    try {
+      const verifyResponse = await paystack.verifyChargeStatus(reference);
+      const gatewayStatus = verifyResponse.ok && verifyResponse.data.data ? verifyResponse.data.data.status : null;
+
+      if (gatewayStatus === 'success') {
+        await settleDeposit(reference, 'success');
+        settledSuccess += 1;
+      } else if (RESOLVED_FAILED_CHARGE_STATUSES.includes(gatewayStatus)) {
+        await settleDeposit(reference, 'failed', verifyResponse.data.data.gateway_response || gatewayStatus);
+        settledFailed += 1;
+      } else {
+        stillPending += 1;
+      }
+    } catch (err) {
+      req.log.error({ err, reference }, 'Reconcile Stale Deposit Error');
+      stillPending += 1;
+    }
+  }
+
+  return { checked: staleResult.rows.length, settled_success: settledSuccess, settled_failed: settledFailed, still_pending: stillPending };
+};
+
 /**
  * Retry momo_withdrawal/final_payout transactions Paystack rejected outright for
  * insufficient_balance — status='pending' with gateway_transfer_code IS NULL means nothing
@@ -185,10 +239,17 @@ const processVaultPayouts = async (req, res) => {
  * A transaction is left untouched (retried again next run) if it's still insufficient_balance,
  * refunded if it now fails for a different, permanent reason, and has its
  * gateway_transfer_code recorded (still pending, awaiting the usual webhook) if it succeeds.
+ *
+ * Also reconciles stale pending deposits against Paystack directly (see
+ * reconcileStaleDeposits above) — folded into this same daily cron rather than a separate
+ * endpoint, since Vercel's Hobby plan caps this project at 2 cron jobs and both slots are
+ * already spoken for (vault-payouts, this one).
  * GET /api/v1/cron/retry-payouts
  */
 const retryPendingPayouts = async (req, res) => {
   try {
+    const depositsReconciled = await reconcileStaleDeposits(req);
+
     const pendingResult = await db.query(
       `SELECT t.id, t.user_id, t.source_vault_id, t.amount, t.gateway_fee, t.gateway_reference,
               u.full_name, u.phone_number, u.momo_network
@@ -200,7 +261,11 @@ const retryPendingPayouts = async (req, res) => {
     );
 
     if (pendingResult.rows.length === 0) {
-      return res.status(200).json({ success: true, message: 'No payouts awaiting retry.', data: { retried: 0 } });
+      return res.status(200).json({
+        success: true,
+        message: 'No payouts awaiting retry.',
+        data: { retried: 0, deposits_reconciled: depositsReconciled },
+      });
     }
 
     let succeeded = 0;
@@ -256,7 +321,13 @@ const retryPendingPayouts = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'Payout retry pass complete.',
-      data: { retried: pendingResult.rows.length, succeeded, still_insufficient_balance: stillInsufficientBalance, refunded },
+      data: {
+        retried: pendingResult.rows.length,
+        succeeded,
+        still_insufficient_balance: stillInsufficientBalance,
+        refunded,
+        deposits_reconciled: depositsReconciled,
+      },
     });
   } catch (error) {
     req.log.error({ err: error }, 'Retry Pending Payouts Error');

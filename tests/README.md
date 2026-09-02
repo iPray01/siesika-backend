@@ -49,20 +49,29 @@ was sending a real email. `DATABASE_URL`, `PAYSTACK_*`, `JWT_SECRET`, etc. still
 ## Rate limiting
 
 Auth endpoints share a Postgres-backed rate limit (`middleware/pgRateLimitStore.js`). Each
-integration file that hits `/auth/*` clears `rate_limit_windows` for the `auth:` prefix in
-its own `beforeAll` — otherwise accumulated hits from a previous run (or another file in
-the same suite) could trip a 429 unrelated to the thing actually being tested.
+integration file that hits `/auth/*` clears `rate_limit_windows` for the `auth:` prefix
+before its tests run — otherwise accumulated hits from a previous run (or another file in
+the same suite) could trip a 429 unrelated to the thing actually being tested. Most files do
+this once, in `beforeAll`; `auth.test.js` clears in `beforeEach` instead, since it alone
+makes far more than the 10-request auth limit across its own tests — clearing before every
+test, not just once, keeps each test's outcome independent of how many auth calls preceded
+it within that file.
 
 ## Paystack-calling paths
 
 `deposit.test.js`, `withdrawal.test.js`, and `cronPayouts.test.js` cover the code paths
 that call Paystack (deposit charge, withdrawal transfer + OTP confirm, cron bulk payout,
-and the daily payout-retry cron), including the money-safety branches: gateway rejection
-(refund), `insufficient_balance` (leave pending for the retry cron, don't refund), and
-webhook settlement (`charge.success`/`transfer.success`, with a real HMAC-SHA512 signature
-computed against `PAYSTACK_SECRET_KEY` — signature verification itself is never mocked).
-Only the four network-calling functions in `utils/paystack.js` are mocked
-(`jest.mock` + `jest.requireActual` for everything else); the DB side of every path (vault
+the daily payout-retry cron, and that same cron's stale-deposit reconciliation pass),
+including the money-safety branches: gateway rejection (refund), `insufficient_balance`
+(leave pending for the retry cron, don't refund), and webhook settlement
+(`charge.success`/`transfer.success`, with a real HMAC-SHA512 signature computed against
+`PAYSTACK_SECRET_KEY` — signature verification itself is never mocked). `cronPayouts.test.js`
+also mocks `verifyChargeStatus` to cover the webhook-delivery blind spot: a deposit stuck
+`pending` past 10 minutes is asked about directly and settled through the same
+`settleDeposit()` the webhook itself uses — success, failure, still-genuinely-pending, a
+failed gateway lookup, and a fresh (not-yet-stale) deposit correctly left alone. Only the
+network-calling functions in `utils/paystack.js` are mocked (`jest.mock` +
+`jest.requireActual` for everything else); the DB side of every path (vault
 locking, balance reservation, refund-on-failure, idempotent settlement) runs for real.
 
 ## What's not covered

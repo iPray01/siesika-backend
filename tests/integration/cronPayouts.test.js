@@ -10,6 +10,7 @@ jest.mock('../../utils/paystack', () => ({
   createTransferRecipient: jest.fn(),
   initiateTransfer: jest.fn(),
   initiateBulkTransfer: jest.fn(),
+  verifyChargeStatus: jest.fn(),
 }));
 const paystack = require('../../utils/paystack');
 
@@ -164,6 +165,21 @@ describe('GET /cron/vault-payouts and /cron/retry-payouts (integration, mocked P
       await db.query(`DELETE FROM transactions WHERE user_id = $1 AND status = 'pending' AND gateway_transfer_code IS NULL`, [userId]);
     });
 
+    // Seeds a pending momo_deposit already older than the 10-minute staleness threshold
+    // reconcileStaleDeposits checks (see cronController.js) — backdating created_at directly
+    // via SQL, since no endpoint can produce an already-old pending transaction.
+    const seedStaleDeposit = async (amount) => {
+      const vault = await request(app).post('/api/v1/vaults/personal').set('Authorization', `Bearer ${token}`).send({});
+      const vaultId = vault.body.data.id;
+      const reference = `DEP-RECONCILE-${Date.now()}-${Math.random()}`;
+      await db.query(
+        `INSERT INTO transactions (user_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, created_at)
+         VALUES ($1, $2, $3, 0, 'momo_deposit', 'pending', $4, NOW() - INTERVAL '15 minutes')`,
+        [userId, vaultId, amount, reference]
+      );
+      return { vaultId, reference };
+    };
+
     // Seeds a transaction row directly — this endpoint retries whatever is already
     // status='pending' AND gateway_transfer_code IS NULL, regardless of how it got there.
     const seedPendingPayout = async (amount) => {
@@ -232,6 +248,80 @@ describe('GET /cron/vault-payouts and /cron/retry-payouts (integration, mocked P
       const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
       expect(res.status).toBe(200);
       expect(res.body.data.retried).toBe(0);
+    });
+
+    describe('stale deposit reconciliation (the webhook-delivery blind spot)', () => {
+      test('a stale deposit Paystack confirms succeeded is settled and credits the vault', async () => {
+        const { vaultId, reference } = await seedStaleDeposit(25);
+        paystack.verifyChargeStatus.mockResolvedValueOnce({ ok: true, status: 200, data: { data: { status: 'success' } } });
+
+        const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+        expect(res.status).toBe(200);
+        expect(paystack.verifyChargeStatus).toHaveBeenCalledWith(reference);
+
+        const tx = await db.query(`SELECT status FROM transactions WHERE gateway_reference = $1`, [reference]);
+        expect(tx.rows[0].status).toBe('success');
+
+        const member = await db.query(`SELECT contributed_amount FROM vault_members WHERE vault_id = $1`, [vaultId]);
+        expect(Number(member.rows[0].contributed_amount)).toBe(25);
+      });
+
+      test('a stale deposit Paystack confirms failed is settled failed, without crediting the vault', async () => {
+        const { vaultId, reference } = await seedStaleDeposit(30);
+        paystack.verifyChargeStatus.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          data: { data: { status: 'failed', gateway_response: 'Declined by issuer' } },
+        });
+
+        const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+        expect(res.status).toBe(200);
+
+        const tx = await db.query(`SELECT status, failure_reason FROM transactions WHERE gateway_reference = $1`, [reference]);
+        expect(tx.rows[0]).toMatchObject({ status: 'failed', failure_reason: 'Declined by issuer' });
+
+        const member = await db.query(`SELECT contributed_amount FROM vault_members WHERE vault_id = $1`, [vaultId]);
+        expect(Number(member.rows[0].contributed_amount)).toBe(0);
+      });
+
+      test('a stale deposit still pending at Paystack too is left untouched for the next run', async () => {
+        const { reference } = await seedStaleDeposit(5);
+        paystack.verifyChargeStatus.mockResolvedValueOnce({ ok: true, status: 200, data: { data: { status: 'pending' } } });
+
+        const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+        expect(res.status).toBe(200);
+
+        const tx = await db.query(`SELECT status FROM transactions WHERE gateway_reference = $1`, [reference]);
+        expect(tx.rows[0].status).toBe('pending');
+      });
+
+      test('a failed Paystack lookup itself leaves the deposit untouched, not crashing the cron', async () => {
+        const { reference } = await seedStaleDeposit(6);
+        paystack.verifyChargeStatus.mockResolvedValueOnce({ ok: false, status: 404, data: { message: 'Transaction reference not found' } });
+
+        const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+        expect(res.status).toBe(200);
+
+        const tx = await db.query(`SELECT status FROM transactions WHERE gateway_reference = $1`, [reference]);
+        expect(tx.rows[0].status).toBe('pending');
+      });
+
+      test('a fresh (not yet stale) pending deposit is left alone by this run', async () => {
+        const vault = await request(app).post('/api/v1/vaults/personal').set('Authorization', `Bearer ${token}`).send({});
+        const vaultId = vault.body.data.id;
+        const reference = `DEP-FRESH-${Date.now()}`;
+        await db.query(
+          `INSERT INTO transactions (user_id, destination_vault_id, amount, gateway_fee, tx_type, status, gateway_reference)
+           VALUES ($1, $2, 8, 0, 'momo_deposit', 'pending', $3)`,
+          [userId, vaultId, reference]
+        );
+
+        const res = await request(app).get('/api/v1/cron/retry-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+        expect(res.status).toBe(200);
+
+        const tx = await db.query(`SELECT status FROM transactions WHERE gateway_reference = $1`, [reference]);
+        expect(tx.rows[0].status).toBe('pending');
+      });
     });
   });
 });
