@@ -9,15 +9,22 @@ verification and provider-code mapping). No DB, no network, fast and hermetic.
 
 `tests/integration/` — real HTTP requests (via `supertest`) against the actual Express
 `app` exported by `api/index.js`, hitting the **real local Postgres database** configured
-in `.env`. Paystack itself is never called — the endpoints under test either don't touch
-it at all (`internalTransfer` is pure Postgres) or the tests seed state directly via SQL
-instead of driving a real charge/transfer through Paystack's test API.
+in `.env`. The real Paystack API itself is never called — `internalTransfer` doesn't touch
+it at all (pure Postgres); the tests that do exercise a Paystack-calling path
+(`deposit.test.js`, `withdrawal.test.js`, `cronPayouts.test.js`) mock only
+`utils/paystack.js`'s network-calling functions (`chargeMomo`, `createTransferRecipient`,
+`initiateTransfer`, `initiateBulkTransfer`) via `jest.mock` + `jest.requireActual`, keeping
+everything else in that module (webhook signature verification, provider/bank-code mapping,
+`isInsufficientBalance`) real. Everything downstream of the mocked call — the DB
+transaction, balance reservation, refund-on-failure, idempotent webhook settlement — runs
+for real against Postgres.
 
 This project's real risk lives almost entirely in SQL and multi-statement DB transactions
 (row locking, atomic reserve-then-refund, idempotency races) — every actual bug found
 during development this way (the `bank_code` casing mismatch, the personal-vault empty
 title, the missing `toBankCode` export) was caught by exercising the real database, not by
-mocking it out. Mocking `pg` would test very little of what actually matters here.
+mocking it out. Mocking `pg` would test very little of what actually matters here — hence
+mocking only the Paystack HTTP boundary and nothing else.
 
 ## Test data isolation
 
@@ -28,6 +35,17 @@ integration file cleans up its own users in `afterAll`. Never point `DATABASE_UR
 database you're not comfortable running `DELETE FROM users WHERE phone_number LIKE '0499%'`
 against.
 
+## Test safety: sandbox mode is forced on
+
+`tests/jest.env.js` (wired in via `jest.config.js`'s `setupFiles`) loads `.env.test`
+before any application module gets a chance to call `dotenv.config()` on `.env` itself —
+dotenv never overwrites a variable that's already set, so this pins `SMS_SANDBOX_MODE` and
+`EMAIL_SANDBOX_MODE` to `true` for every test run regardless of what `.env` has them set
+to. Found while adding the Paystack-path tests below: `.env` had `EMAIL_SANDBOX_MODE=false`
+with a real `RESEND_API_KEY`, so every test run that registers a user (nearly all of them)
+was sending a real email. `DATABASE_URL`, `PAYSTACK_*`, `JWT_SECRET`, etc. still come from
+`.env` as before — only the two sandbox flags are pinned.
+
 ## Rate limiting
 
 Auth endpoints share a Postgres-backed rate limit (`middleware/pgRateLimitStore.js`). Each
@@ -35,11 +53,22 @@ integration file that hits `/auth/*` clears `rate_limit_windows` for the `auth:`
 its own `beforeAll` — otherwise accumulated hits from a previous run (or another file in
 the same suite) could trip a 429 unrelated to the thing actually being tested.
 
+## Paystack-calling paths
+
+`deposit.test.js`, `withdrawal.test.js`, and `cronPayouts.test.js` cover the code paths
+that call Paystack (deposit charge, withdrawal transfer + OTP confirm, cron bulk payout,
+and the daily payout-retry cron), including the money-safety branches: gateway rejection
+(refund), `insufficient_balance` (leave pending for the retry cron, don't refund), and
+webhook settlement (`charge.success`/`transfer.success`, with a real HMAC-SHA512 signature
+computed against `PAYSTACK_SECRET_KEY` — signature verification itself is never mocked).
+Only the four network-calling functions in `utils/paystack.js` are mocked
+(`jest.mock` + `jest.requireActual` for everything else); the DB side of every path (vault
+locking, balance reservation, refund-on-failure, idempotent settlement) runs for real.
+
 ## What's not covered
 
-Paystack-calling code paths (deposit charge, withdrawal transfer, cron bulk payout) are
-exercised manually against Paystack's real test API rather than automated — see the
-"Implementation Notes" in `SPRINT_02_PERSONAL_SUSU_PAYMENTS.md` and
-`SPRINT_04_INTERNAL_TRANSFERS_CRONS.md` for what was verified and how. Automating those
-would need either a Paystack sandbox mock or VCR-style recorded fixtures — worth adding
-later, not attempted here.
+The mocked-Paystack tests above verify this codebase's own handling of Paystack's
+documented response shapes — they can't catch Paystack's real API drifting from what's
+mocked (a changed field name, a new rejection code). See the "Implementation Notes" in
+`SPRINT_02_PERSONAL_SUSU_PAYMENTS.md` and `SPRINT_04_INTERNAL_TRANSFERS_CRONS.md` for what
+was separately verified live against Paystack's real test API.
