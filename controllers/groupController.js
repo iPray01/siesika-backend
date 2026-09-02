@@ -1,5 +1,5 @@
 const db = require('../config/db');
-const { isValidTitle, isFutureDate, isValidAmount, MAX_TRANSACTION_AMOUNT } = require('../utils/validators');
+const { isValidTitle, isFutureDate, isValidAmount, isValidUuid, MAX_TRANSACTION_AMOUNT } = require('../utils/validators');
 
 const ALLOWED_STATUS_TRANSITIONS = ['active', 'rejected'];
 
@@ -85,6 +85,43 @@ const listGroups = async (req, res) => {
     return res.status(200).json({ success: true, data: result.rows });
   } catch (error) {
     req.log.error({ err: error }, 'List Groups Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Discover joinable groups by title — the only way to learn a group's id
+ * without being told it directly, since :id is a uuid you can't guess.
+ * GET /api/v1/vaults/group/discover?search=<title>
+ */
+const discoverGroups = async (req, res) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    if (!search) {
+      return res.status(400).json({ success: false, message: 'search is required.' });
+    }
+
+    const result = await db.query(
+      `SELECT v.id, v.title, v.maturity_date, v.created_at,
+              COUNT(vm2.id) FILTER (WHERE vm2.status = 'active') AS active_member_count
+       FROM vaults v
+       LEFT JOIN vault_members vm2 ON vm2.vault_id = v.id
+       WHERE v.v_type = 'group'
+         AND v.title ILIKE '%' || $1 || '%'
+         AND NOT EXISTS (
+           SELECT 1 FROM vault_members vm
+           WHERE vm.vault_id = v.id AND vm.user_id = $2
+         )
+       GROUP BY v.id, v.title, v.maturity_date, v.created_at
+       ORDER BY v.created_at DESC
+       LIMIT 20`,
+      [search, req.user.id]
+    );
+
+    return res.status(200).json({ success: true, data: result.rows });
+  } catch (error) {
+    req.log.error({ err: error }, 'Discover Groups Error');
     return res.status(500).json({ success: false, message: 'Internal server error.' });
   }
 };
@@ -201,6 +238,12 @@ const updateMemberStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: `status must be one of: ${ALLOWED_STATUS_TRANSITIONS.join(', ')}.` });
     }
 
+    // :id was already validated by loadGroupVault, but :userId is a second, independent
+    // path param never checked — same "invalid input syntax for type uuid" 500 risk.
+    if (!isValidUuid(targetUserId)) {
+      return res.status(404).json({ success: false, message: 'No pending membership request found for this user.' });
+    }
+
     const result = await db.query(
       `UPDATE vault_members
        SET status = $1
@@ -227,6 +270,7 @@ const updateMemberStatus = async (req, res) => {
 module.exports = {
   createGroup,
   listGroups,
+  discoverGroups,
   getGroupDashboard,
   joinGroup,
   listPendingMembers,

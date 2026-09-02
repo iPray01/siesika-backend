@@ -1,10 +1,21 @@
 const db = require('../config/db');
+const { isValidUuid } = require('../utils/validators');
 
 // Loads the group vault named by :id onto req.groupVault, or 404s. Shared by every
 // route below the /vaults/group/:id prefix so each doesn't repeat the lookup.
 const loadGroupVault = async (req, res, next) => {
   try {
     const { id } = req.params;
+
+    // A malformed id (e.g. a group name typed into this slot, not knowing the actual id)
+    // would otherwise reach the query below and throw "invalid input syntax for type uuid"
+    // — a raw Postgres error the generic catch turns into an unhelpful 500. Treated the same
+    // as "not found" rather than a distinct 400: there's no meaningful difference to the
+    // caller between a well-formed id that doesn't exist and one that was never valid.
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'Group not found.' });
+    }
+
     const result = await db.query(
       `SELECT id, title, v_type, maturity_date, created_by, created_at FROM vaults WHERE id = $1 AND v_type = 'group'`,
       [id]

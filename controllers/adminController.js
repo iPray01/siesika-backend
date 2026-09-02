@@ -1,7 +1,7 @@
 const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const logger = require('../utils/logger');
-const { clampInt } = require('../utils/validators');
+const { clampInt, isValidUuid } = require('../utils/validators');
 
 /**
  * List users pending admin approval — a decision (approved or rejected) removes a user
@@ -37,6 +37,9 @@ const listPendingUsers = async (req, res) => {
 const approveUser = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
     const result = await db.query(
       `UPDATE users
@@ -71,6 +74,9 @@ const approveUser = async (req, res) => {
 const rejectUser = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
     const result = await db.query(
       `UPDATE users
@@ -232,6 +238,9 @@ const suspendUser = async (req, res) => {
     const { id } = req.params;
     const { is_suspended } = req.body;
 
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
     if (typeof is_suspended !== 'boolean') {
       return res.status(400).json({ success: false, message: 'is_suspended must be a boolean.' });
     }

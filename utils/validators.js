@@ -1,6 +1,10 @@
 // Ghana local format: 0 followed by 9 digits (e.g. 0551234567), or +233 followed by 9 digits.
 const PHONE_REGEX = /^(0\d{9}|\+233\d{9})$/;
 
+// Standard 8-4-4-4-12 hex UUID shape (any version/variant — Postgres's uuid column accepts
+// all of them, so this doesn't need to be version-specific either).
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // Vodafone Ghana rebranded to Telecel Ghana (2023) — TELECEL is the current name and the
 // one shown to users; VODAFONE stays accepted as a legacy alias for any existing data/older
 // clients still sending it. Paystack's own gateway hasn't caught up to the rebrand (its API
@@ -14,6 +18,13 @@ const MIN_PASSWORD_LENGTH = 8;
 const MAX_TRANSACTION_AMOUNT = 50000; // GH₵50,000 — defensive cap against fat-finger/overflow/abuse input
 
 const isValidPhoneNumber = (phone) => typeof phone === 'string' && PHONE_REGEX.test(phone.trim());
+
+// Regression guard: a route/id path param passed raw into `WHERE id = $1` against a
+// Postgres uuid column throws "invalid input syntax for type uuid" for anything that isn't
+// one — e.g. a group name typed into a :id slot expecting a UUID — and that error wasn't
+// specifically caught anywhere, surfacing as a raw 500 instead of a clean 404. Found live:
+// joining a group by name (not knowing its id) 500'd instead of 404ing.
+const isValidUuid = (value) => typeof value === 'string' && UUID_REGEX.test(value.trim());
 
 const isValidMomoNetwork = (network) =>
   typeof network === 'string' && ALLOWED_MOMO_NETWORKS.includes(network.trim().toUpperCase());
@@ -88,6 +99,7 @@ module.exports = {
   MAX_USERNAME_LENGTH,
   MAX_EMAIL_LENGTH,
   isValidPhoneNumber,
+  isValidUuid,
   isValidMomoNetwork,
   isValidPassword,
   isValidAmount,

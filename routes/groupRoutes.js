@@ -4,6 +4,7 @@ const router = express.Router();
 const {
   createGroup,
   listGroups,
+  discoverGroups,
   getGroupDashboard,
   joinGroup,
   listPendingMembers,
@@ -14,6 +15,8 @@ const { loadGroupVault, requireGroupMember, requireGroupAdmin } = require('../mi
 
 router.post('/', verifyToken, createGroup);
 router.get('/', verifyToken, listGroups);
+// Must be registered before /:id — otherwise Express would treat "discover" as an :id value.
+router.get('/discover', verifyToken, discoverGroups);
 router.get('/:id', verifyToken, loadGroupVault, requireGroupMember, getGroupDashboard);
 router.post('/:id/join', verifyToken, loadGroupVault, joinGroup);
 router.get('/:id/members/pending', verifyToken, loadGroupVault, requireGroupAdmin, listPendingMembers);

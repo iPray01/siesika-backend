@@ -1,0 +1,18 @@
+the consolidated frontend fix list, everything from today:
+
+Client app — must fix:
+
+Withdrawal: add the confirm step. POST /vaults/personal/withdraw only sends an OTP now; call POST /vaults/personal/withdraw/confirm with {otp} to actually complete it.
+Register: treat both 200 and 201 as success (200 = resumed an abandoned unverified signup, 201 = brand new).
+Refetch personal vault balance after any internal transfer (see above) — not a bug, just avoids a stale UI number.
+Client app — should fix:
+4. MoMo network selector: show "Telecel" instead of "Vodafone" (backend still accepts VODAFONE as a legacy alias, so nothing breaks if you don't, but it's the wrong brand name now).
+5. Group join: build a "find a group" search box before the join form. New endpoint: GET /vaults/group/discover?search=<title> (Bearer token) — case-insensitive partial title match, returns [{id, title, maturity_date, active_member_count}] for groups the user isn't already a member of (max 20 results, search is required). Use the returned id to call POST /vaults/group/:id/join — don't let the user type a name directly into the join call, it still needs a real UUID.
+
+Admin app — must fix:
+6. Platform-metrics: processed_transaction_volume and fees_collected changed from plain numbers to { total, by_type: {...} } objects.
+
+Admin app — new, optional:
+7. PATCH /admin/users/:id/reject — reject button, mirrors approve.
+8. GET /admin/transactions — full transaction history view, separate from the existing failed-transactions view.
+
