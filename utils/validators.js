@@ -1,7 +1,13 @@
 // Ghana local format: 0 followed by 9 digits (e.g. 0551234567), or +233 followed by 9 digits.
 const PHONE_REGEX = /^(0\d{9}|\+233\d{9})$/;
 
-const ALLOWED_MOMO_NETWORKS = ['MTN', 'VODAFONE', 'AIRTELTIGO'];
+// Vodafone Ghana rebranded to Telecel Ghana (2023) — TELECEL is the current name and the
+// one shown to users; VODAFONE stays accepted as a legacy alias for any existing data/older
+// clients still sending it. Paystack's own gateway hasn't caught up to the rebrand (its API
+// still calls this network "Vodafone" with code VOD, confirmed live against
+// GET /bank?currency=GHS&type=mobile_money) — see utils/paystack.js for where TELECEL is
+// mapped to Paystack's unchanged wire codes.
+const ALLOWED_MOMO_NETWORKS = ['MTN', 'TELECEL', 'VODAFONE', 'AIRTELTIGO'];
 
 const MIN_PASSWORD_LENGTH = 8;
 

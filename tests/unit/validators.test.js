@@ -37,9 +37,11 @@ describe('isValidPhoneNumber', () => {
 });
 
 describe('isValidMomoNetwork', () => {
-  test.each(['MTN', 'VODAFONE', 'AIRTELTIGO'])('accepts %s', (network) => {
+  test.each(['MTN', 'TELECEL', 'VODAFONE', 'AIRTELTIGO'])('accepts %s', (network) => {
     expect(isValidMomoNetwork(network)).toBe(true);
   });
+  // VODAFONE stays a legacy alias for TELECEL (Vodafone Ghana rebranded to Telecel Ghana
+  // in 2023) — both must keep validating for any existing data/older clients.
   test('is case-insensitive', () => {
     expect(isValidMomoNetwork('mtn')).toBe(true);
   });

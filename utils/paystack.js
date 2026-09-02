@@ -4,17 +4,25 @@ const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
 // Charge endpoint (POST /charge, mobile_money.provider) — lowercase slug, confirmed
 // working against the live Paystack test API.
+//
+// TELECEL: Vodafone Ghana rebranded to Telecel Ghana (2023), and utils/validators.js's
+// ALLOWED_MOMO_NETWORKS now accepts TELECEL as the current user-facing name (VODAFONE stays
+// a legacy alias). Paystack's own API has NOT caught up to the rebrand — re-confirmed live
+// against GET /bank?currency=GHS&type=mobile_money on 2026-09-02, it still returns this
+// network as "Vodafone" with code VOD — so both names must map to the SAME unchanged wire
+// codes below. Re-verify against that endpoint if Paystack ever adds a distinct Telecel
+// entry or reports "invalid_bank_code" again.
 const MOMO_CHARGE_PROVIDER_CODES = {
   MTN: 'mtn',
+  TELECEL: 'vod',
   VODAFONE: 'vod',
   AIRTELTIGO: 'atl',
 };
 
-// Transfer recipient endpoint (POST /transferrecipient, bank_code) — uppercase bank
-// code, confirmed against GET /bank?currency=GHS&type=mobile_money on 2026-09-01.
-// Re-verify against that endpoint if Paystack ever reports "invalid_bank_code" again.
+// Transfer recipient endpoint (POST /transferrecipient, bank_code) — uppercase bank code.
 const MOMO_BANK_CODES = {
   MTN: 'MTN',
+  TELECEL: 'VOD',
   VODAFONE: 'VOD',
   AIRTELTIGO: 'ATL',
 };

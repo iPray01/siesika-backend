@@ -5,7 +5,11 @@ const { clampInt } = require('../utils/validators');
 
 /**
  * List users pending admin approval — a decision (approved or rejected) removes a user
- * from this listing either way, so it only ever shows accounts still awaiting one.
+ * from this listing either way, so it only ever shows accounts still awaiting one. Also
+ * excludes accounts that haven't verified their phone yet: reviewing an unverified signup
+ * for approval is premature (they may never come back to finish verifying, or the details
+ * submitted haven't even been proven to belong to them), and login is blocked until
+ * phone_verified anyway, so there's nothing for an admin to usefully act on yet.
  * GET /api/v1/admin/users/pending
  */
 const listPendingUsers = async (req, res) => {
@@ -13,7 +17,7 @@ const listPendingUsers = async (req, res) => {
     const result = await db.query(
       `SELECT id, full_name, phone_number, momo_network, sys_role, is_suspended, is_approved, is_rejected, created_at
        FROM users
-       WHERE is_approved = FALSE AND is_rejected = FALSE
+       WHERE is_approved = FALSE AND is_rejected = FALSE AND phone_verified = TRUE
        ORDER BY created_at ASC`
     );
 

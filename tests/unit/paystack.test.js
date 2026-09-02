@@ -53,6 +53,10 @@ describe('MoMo provider code mapping', () => {
   // with a real Paystack error (invalid_bank_code) that was caught during manual testing.
   test.each([
     ['MTN', 'mtn', 'MTN'],
+    // TELECEL is the current user-facing name (Vodafone Ghana rebranded in 2023); Paystack's
+    // own gateway hasn't caught up (confirmed live 2026-09-02), so both names still map to
+    // the same unchanged 'vod'/'VOD' wire codes.
+    ['TELECEL', 'vod', 'VOD'],
     ['VODAFONE', 'vod', 'VOD'],
     ['AIRTELTIGO', 'atl', 'ATL'],
   ])('%s maps to charge provider "%s" and bank code "%s"', (network, chargeCode, bankCode) => {

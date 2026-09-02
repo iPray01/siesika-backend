@@ -12,9 +12,12 @@ const {
 
 describe('Auth flow (integration, real local Postgres)', () => {
   const phone = uniquePhone();
-  const username = uniqueUsername();
-  const email = uniqueEmail();
-  const password = 'InitialPass123';
+  // username/email/password are reassigned by the "resumes that account" test below, which
+  // updates them server-side via the same phone number — every later test in this file
+  // authenticates against whatever the most recent registration attempt actually set.
+  let username = uniqueUsername();
+  let email = uniqueEmail();
+  let password = 'InitialPass123';
 
   // This file makes far more than 10 auth-endpoint calls (the authLimiter's cap) across
   // all its tests — clearing before every test, not just once, keeps each test's outcome
@@ -84,11 +87,33 @@ describe('Auth flow (integration, real local Postgres)', () => {
     token = res.body.data.token;
   });
 
-  test('rejects a duplicate phone number', async () => {
+  // Regression test: a real production incident (SMS delivery silently sandboxed) left a
+  // genuine user's first registration permanently unverified with no way to retry — phone,
+  // username, and email were all "already registered." Since the account is still
+  // unverified at this point in the suite, re-registering with the same phone must now
+  // resume that account (200, same id, details updated, fresh OTP) rather than 409 —
+  // see the later "once verified, a duplicate phone is still rejected" test for the case
+  // this must NOT apply to.
+  test('re-registering an unverified phone number resumes that account instead of rejecting it', async () => {
+    const newUsername = uniqueUsername();
+    const newEmail = uniqueEmail();
     const res = await request(app)
       .post('/api/v1/auth/register')
-      .send({ full_name: 'Duplicate', username: uniqueUsername(), email: uniqueEmail(), phone_number: phone, momo_network: 'MTN', password });
-    expect(res.status).toBe(409);
+      .send({ full_name: 'Resumed Registration', username: newUsername, email: newEmail, phone_number: phone, momo_network: 'TELECEL', password: 'ResumedPass123' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user.phone_number).toBe(phone);
+    expect(res.body.data.user.username).toBe(newUsername);
+    expect(res.body.data.user.email).toBe(newEmail);
+    expect(res.body.data.user.momo_network).toBe('TELECEL');
+    expect(res.body.data.user.phone_verified).toBe(false);
+
+    // The resume replaced this account's credentials/token — later tests in this file
+    // authenticate with the resumed password and the fresh token it returned.
+    token = res.body.data.token;
+    password = 'ResumedPass123';
+    username = newUsername;
+    email = newEmail;
   });
 
   test('rejects a duplicate username', async () => {
@@ -153,6 +178,17 @@ describe('Auth flow (integration, real local Postgres)', () => {
       expect(res.status).toBe(200);
       expect(res.body.data.token).toBeDefined();
       expect(res.body.data.user.phone_verified).toBe(true);
+    });
+
+    // The resume path above only applies while phone_verified is still false — once
+    // verified, this must go back to a hard 409, or anyone could "resume" (and thereby
+    // overwrite the credentials of) an already-verified account just by knowing its phone
+    // number, without proving anything.
+    test('once verified, re-registering the same phone number is rejected, not resumed', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({ full_name: 'Hijack Attempt', username: uniqueUsername(), email: uniqueEmail(), phone_number: phone, momo_network: 'MTN', password: 'HijackAttempt123' });
+      expect(res.status).toBe(409);
     });
   });
 
