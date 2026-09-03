@@ -7,6 +7,7 @@ const {
   resendRegistrationOtp,
   verifyEmail,
   resendEmailOtp,
+  verifyEmailLink,
   login,
   forgotPassword,
   resetPassword,
@@ -30,5 +31,8 @@ router.post('/logout', verifyToken, logout);
 // session by the time an email OTP exists (registration issues a token immediately).
 router.post('/verify-email', authLimiter, verifyToken, verifyEmail);
 router.post('/verify-email/resend', authLimiter, verifyToken, resendEmailOtp);
+// Public (opened directly from an email client, no session guaranteed) — the one-click
+// "Verify my email" button in the email itself. Same authLimiter as every other OTP endpoint.
+router.get('/verify-email/link', authLimiter, verifyEmailLink);
 
 module.exports = router;

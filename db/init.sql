@@ -34,6 +34,12 @@ CREATE TABLE users (
     withdrawal_otp VARCHAR(6),
     withdrawal_otp_expires TIMESTAMP WITH TIME ZONE,
     withdrawal_pending_amount NUMERIC(12, 2),
+    pending_phone_number VARCHAR(15),
+    phone_update_otp VARCHAR(6),
+    phone_update_otp_expires TIMESTAMP WITH TIME ZONE,
+    pending_email VARCHAR(255),
+    email_update_otp VARCHAR(6),
+    email_update_otp_expires TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );

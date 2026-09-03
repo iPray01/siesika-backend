@@ -169,6 +169,43 @@ const getGroupDashboard = async (req, res) => {
 };
 
 /**
+ * Edit a syndicate group's title and/or maturity_date. Owner only (requireGroupOwner) — an
+ * 'admin' member can approve/reject joins but not rename or reschedule the group itself.
+ * Individual members' target_amount is unaffected — that's set per-member at join time, not a
+ * property of the group itself.
+ * PATCH /api/v1/vaults/group/:id
+ */
+const updateGroup = async (req, res) => {
+  try {
+    const vaultId = req.params.id;
+    const { title, maturity_date } = req.body;
+
+    if (title === undefined && maturity_date === undefined) {
+      return res.status(400).json({ success: false, message: 'Provide at least one field to update (title or maturity_date).' });
+    }
+    if (title !== undefined && !isValidTitle(title)) {
+      return res.status(400).json({ success: false, message: 'title must be a non-empty string of at most 120 characters.' });
+    }
+    if (maturity_date !== undefined && !isFutureDate(maturity_date)) {
+      return res.status(400).json({ success: false, message: 'maturity_date must be a valid future date.' });
+    }
+
+    const result = await db.query(
+      `UPDATE vaults
+       SET title = COALESCE($1, title), maturity_date = COALESCE($2::TIMESTAMPTZ, maturity_date)
+       WHERE id = $3 AND v_type = 'group'
+       RETURNING id, title, v_type, maturity_date, created_by, created_at`,
+      [title !== undefined ? title.trim() : null, maturity_date !== undefined ? maturity_date : null, vaultId]
+    );
+
+    return res.status(200).json({ success: true, message: 'Group updated.', data: result.rows[0] });
+  } catch (error) {
+    req.log.error({ err: error }, 'Update Group Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
  * Request membership in a group with an individual target
  * POST /api/v1/vaults/group/:id/join
  */
@@ -272,6 +309,7 @@ module.exports = {
   listGroups,
   discoverGroups,
   getGroupDashboard,
+  updateGroup,
   joinGroup,
   listPendingMembers,
   updateMemberStatus,

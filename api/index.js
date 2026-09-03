@@ -129,11 +129,12 @@ app.get('/api/v1', (req, res) => {
     'Gateway Signature': 'text-brand-accent',
     'Group Member': 'text-brand-primary',
     'Group Admin': 'text-brand-accent',
+    'Group Owner': 'text-brand-accent',
     'Vercel Cron Secret': 'text-brand-accent',
     'Admin Staff': 'text-brand-accent',
   };
 
-  const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin', 'Admin Staff'];
+  const tokenAuthLevels = ['Bearer Token', 'Super Admin', 'Group Member', 'Group Admin', 'Group Owner', 'Admin Staff'];
 
   const buildCurl = (ep) => {
     const lines = [`curl -X ${ep.method} '${origin}/api/v1${ep.path}'`];
@@ -192,6 +193,14 @@ app.get('/api/v1', (req, res) => {
           body: null,
         },
         {
+          method: 'GET',
+          path: '/auth/verify-email/link',
+          auth: 'Public',
+          description: 'One-click verification via the "Verify my email" button included in the verification email itself (sent at login and by the resend endpoint above). Verifies the given email+otp, then redirects to FRONTEND_URL/profile (or shows a plain success/failure page if FRONTEND_URL is unset).',
+          body: null,
+          note: 'Query params: email, otp. Opened directly from an email client, so unlike verify-email above it is public, not Bearer-protected.',
+        },
+        {
           method: 'POST',
           path: '/auth/login',
           auth: 'Public',
@@ -236,8 +245,23 @@ app.get('/api/v1', (req, res) => {
           method: 'PUT',
           path: '/users/me',
           auth: 'Bearer Token',
-          description: 'Update the authenticated user’s profile. All fields optional — provide at least one. Changing phone_number resets phone_verified to false; changing email resets email_verified to false. Both require re-verification via their respective OTP endpoints.',
+          description: 'Update the authenticated user’s profile. All fields optional — provide at least one. full_name/username/momo_network apply immediately. A phone_number or email change is NOT applied immediately — it is held pending and an OTP is sent to the new number/address; confirm with the endpoints below to actually complete the change.',
           body: { full_name: 'Ama Owusu', username: 'ama_owusu', email: 'ama@example.com', momo_network: 'TELECEL', phone_number: '0551234567' },
+          note: 'Returns data.pending_phone_number / data.pending_email (and sandbox_phone_update_otp / sandbox_email_update_otp when sandboxed) if a change was submitted. Calling this again with the same new value resends the OTP.',
+        },
+        {
+          method: 'POST',
+          path: '/users/me/confirm-phone-update',
+          auth: 'Bearer Token',
+          description: 'Confirm a pending phone number change requested via PUT /users/me, using the OTP sent to the NEW number. On success, phone_number is updated and phone_verified is set to true.',
+          body: { otp: '7F3D9A' },
+        },
+        {
+          method: 'POST',
+          path: '/users/me/confirm-email-update',
+          auth: 'Bearer Token',
+          description: 'Confirm a pending email change requested via PUT /users/me, using the OTP sent to the NEW address. On success, email is updated and email_verified is set to true.',
+          body: { otp: '7F3D9A' },
         },
       ],
     },
@@ -329,6 +353,13 @@ app.get('/api/v1', (req, res) => {
           body: null,
         },
         {
+          method: 'PATCH',
+          path: '/vaults/personal',
+          auth: 'Bearer Token',
+          description: 'Edit the caller’s Personal Susu vault. Any subset of title/target_amount/maturity_date — at least one required. Never accepts a balance field; contributed_amount only ever changes through deposits/withdrawals/transfers.',
+          body: { title: 'My Susu Vault', target_amount: 750, maturity_date: '2027-06-30' },
+        },
+        {
           method: 'POST',
           path: '/vaults/personal/withdraw',
           auth: 'Bearer Token',
@@ -402,11 +433,27 @@ app.get('/api/v1', (req, res) => {
         },
         {
           method: 'GET',
+          path: '/vaults/group/discover',
+          auth: 'Bearer Token',
+          description: 'Find joinable groups by a case-insensitive, partial title match — the only way to learn a group’s id without being told it directly. Excludes groups the caller already has any membership row in.',
+          body: null,
+          note: 'Query param search is required. Returns up to 20 results: id, title, maturity_date, active_member_count.',
+        },
+        {
+          method: 'GET',
           path: '/vaults/group/:id',
           auth: 'Group Member',
           description: 'Group dashboard: dynamic total target, dynamic pool balance, active member count, and each active member’s individual target/progress.',
           body: null,
           note: 'Any pending or active member can view. Replace :id with a real group id.',
+        },
+        {
+          method: 'PATCH',
+          path: '/vaults/group/:id',
+          auth: 'Group Owner',
+          description: 'Edit the group’s title and/or maturity_date. Owner only — stricter than Group Admin, so an admin member can still approve/reject joins but cannot rename or reschedule the group.',
+          body: { title: 'Rent Susu 2027 (renamed)', maturity_date: '2027-12-31' },
+          note: 'Replace :id with a real group id. Individual members’ own target_amount is untouched.',
         },
         {
           method: 'POST',

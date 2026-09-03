@@ -5,11 +5,11 @@
 // correlation id. Returns `true` when sandboxed (nothing was actually sent) so callers can
 // decide whether it's safe to also hand the OTP back in the API response — never when a real
 // send was attempted, sandboxed or not.
-const sendEmail = async (logger, email, subject, message) => {
+const sendEmail = async (logger, email, subject, message, html) => {
   const emailSandboxMode = process.env.EMAIL_SANDBOX_MODE !== 'false';
 
   if (emailSandboxMode || !process.env.RESEND_API_KEY) {
-    logger.info({ email, subject, message }, 'Email sandbox: message not sent, logged instead');
+    logger.info({ email, subject, message, html }, 'Email sandbox: message not sent, logged instead');
     return true;
   }
 
@@ -25,6 +25,10 @@ const sendEmail = async (logger, email, subject, message) => {
         to: [email],
         subject,
         text: message,
+        // Optional HTML alternative (e.g. a "Verify my email" button) — text stays the
+        // fallback for clients that don't render HTML. Omitted entirely when not passed,
+        // so every existing plain-text caller is unaffected.
+        ...(html ? { html } : {}),
       }),
     });
 
