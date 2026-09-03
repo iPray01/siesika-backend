@@ -26,6 +26,63 @@ const replayResponse = (tx) => ({
 });
 
 /**
+ * Submit the OTP Paystack itself sends for some Ghana MoMo charges — step 2 of a deposit
+ * that came back from initializeDeposit with gateway_status: 'send_otp'. Found live: a real
+ * deposit got stuck here because nothing in this codebase called this Paystack endpoint at all.
+ * Settlement itself still only ever happens via the charge.success/charge.failed webhook
+ * (settleDeposit, unchanged) — this call just tells Paystack to proceed with the charge.
+ * POST /api/v1/payments/deposit/submit-otp
+ */
+const submitDepositOtp = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { reference, otp } = req.body;
+
+    if (!reference || !otp) {
+      return res.status(400).json({ success: false, message: 'reference and otp are required.' });
+    }
+
+    const txResult = await db.query(
+      `SELECT user_id, status, tx_type FROM transactions WHERE gateway_reference = $1`,
+      [reference]
+    );
+    if (txResult.rows.length === 0 || txResult.rows[0].user_id !== userId || txResult.rows[0].tx_type !== 'momo_deposit') {
+      return res.status(404).json({ success: false, message: 'Deposit not found.' });
+    }
+    if (txResult.rows[0].status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'This deposit is no longer awaiting an OTP.' });
+    }
+
+    const otpResponse = await paystack.submitChargeOtp({ otp, reference });
+
+    if (!otpResponse.ok) {
+      req.log.error(
+        { gatewayStatus: otpResponse.status, gateway: otpResponse.data },
+        'Paystack Submit Charge OTP Failed'
+      );
+      return res.status(502).json({
+        success: false,
+        message: 'Failed to submit the OTP to the payment gateway.',
+        gateway: otpResponse.data,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'OTP submitted. The deposit settles once the gateway confirms the transaction.',
+      data: {
+        reference,
+        gateway_status: otpResponse.data.data && otpResponse.data.data.status,
+        display_text: (otpResponse.data.data && otpResponse.data.data.display_text) || null,
+      },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Submit Deposit OTP Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
  * Initialize a MoMo deposit into the caller's Personal Susu vault
  * POST /api/v1/payments/deposit/initialize
  */
@@ -581,4 +638,4 @@ const listTransactions = async (req, res) => {
   }
 };
 
-module.exports = { initializeDeposit, requestWithdrawal, confirmWithdrawal, paystackWebhook, listTransactions, refundFailedDebit, settleDeposit };
+module.exports = { initializeDeposit, submitDepositOtp, requestWithdrawal, confirmWithdrawal, paystackWebhook, listTransactions, refundFailedDebit, settleDeposit };

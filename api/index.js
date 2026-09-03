@@ -387,7 +387,15 @@ app.get('/api/v1', (req, res) => {
           auth: 'Bearer Token',
           description: 'Initialize a MoMo deposit push prompt for the requested amount. A 1.95% gateway fee is added on top and charged to the caller; only the requested amount is credited to the vault once Paystack confirms the charge.',
           body: { amount: 100 },
-          note: 'Requires admin approval (is_approved = true) and an existing personal vault. Optional Idempotency-Key header — a retried request with the same key returns the original result instead of charging twice.',
+          note: 'Requires admin approval (is_approved = true) and an existing personal vault. Optional Idempotency-Key header — a retried request with the same key returns the original result instead of charging twice. If the response’s data.gateway_status is "send_otp", complete the deposit with the endpoint below instead of waiting on the push prompt.',
+        },
+        {
+          method: 'POST',
+          path: '/payments/deposit/submit-otp',
+          auth: 'Bearer Token',
+          description: 'Step 2 for a deposit that came back from initialize with gateway_status "send_otp" — some Ghana MoMo charges require an OTP Paystack itself sends be submitted before the charge proceeds. Settlement still only happens via the webhook; this just unblocks it at the gateway.',
+          body: { reference: 'DEP-...', otp: '123456' },
+          note: 'Requires admin approval (is_approved = true). reference must belong to a still-pending deposit owned by the caller.',
         },
         {
           method: 'POST',
