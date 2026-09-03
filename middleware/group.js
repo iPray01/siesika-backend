@@ -79,4 +79,28 @@ const requireGroupAdmin = async (req, res, next) => {
   }
 };
 
-module.exports = { loadGroupVault, requireGroupMember, requireGroupAdmin };
+// Only the active owner of this specific group — stricter than requireGroupAdmin, which also
+// lets an 'admin' member through. Used for edits (title/maturity_date) that should stay with
+// whoever created the group, not delegate to every admin. Must run after loadGroupVault.
+const requireGroupOwner = async (req, res, next) => {
+  try {
+    const result = await db.query(
+      `SELECT id, member_role, status
+       FROM vault_members WHERE vault_id = $1 AND user_id = $2`,
+      [req.params.id, req.user.id]
+    );
+    const membership = result.rows[0];
+
+    if (!membership || membership.status !== 'active' || membership.member_role !== 'owner') {
+      return res.status(403).json({ success: false, message: 'Only the group owner can do this.' });
+    }
+
+    req.membership = membership;
+    next();
+  } catch (error) {
+    req.log.error({ err: error }, 'Require Group Owner Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+module.exports = { loadGroupVault, requireGroupMember, requireGroupAdmin, requireGroupOwner };
