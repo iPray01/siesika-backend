@@ -74,6 +74,17 @@ const chargeMomo = ({ email, amountCedis, phone, momoNetwork, reference }) => {
   });
 };
 
+// Some Ghana MoMo charges come back from POST /charge with data.status === 'send_otp' instead
+// of settling straight to pay_offline/success — Paystack itself (not the customer's network)
+// requires the OTP it just sent be submitted back before the charge proceeds. Found live: a
+// real deposit attempt got stuck here because nothing in this codebase called this endpoint.
+const submitChargeOtp = ({ otp, reference }) => {
+  return paystackRequest('/charge/submit_otp', {
+    method: 'POST',
+    body: JSON.stringify({ otp, reference }),
+  });
+};
+
 const createTransferRecipient = ({ name, phone, momoNetwork }) => {
   return paystackRequest('/transferrecipient', {
     method: 'POST',
@@ -155,6 +166,7 @@ module.exports = {
   toBankCode,
   toPesewas,
   chargeMomo,
+  submitChargeOtp,
   createTransferRecipient,
   initiateTransfer,
   initiateBulkTransfer,
