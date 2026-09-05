@@ -34,6 +34,12 @@ Server runs at `http://localhost:5000`, root docs page at `http://localhost:5000
 > ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved BOOLEAN NOT NULL DEFAULT FALSE;
 > ```
 > Without it, register/login/admin-approve fail with `column "is_approved" does not exist`.
+>
+> Personal vault withdrawals now route through admin approval (see "Withdrawal Approval" below) — a new `tx_status` value backs that. On an existing database, apply it manually (must run as its own statement, outside any transaction that also uses the new value):
+> ```sql
+> ALTER TYPE tx_status ADD VALUE IF NOT EXISTS 'awaiting_admin_approval';
+> ```
+> Without it, confirming a personal vault withdrawal fails with `invalid input value for enum tx_status`.
 
 ### Environment variables
 See `.env.example` for the full list. Notable ones:
@@ -113,6 +119,8 @@ A Susu vault's value proposition depends on withdrawals feeling instant — but 
 
 Because a float can legitimately run dry between top-ups, every payout path treats Paystack's `insufficient_balance` rejection as *temporary*, not *permanent* — see "Payout retry queue" in Sprint 04's implementation notes (`SPRINT_04_INTERNAL_TRANSFERS_CRONS.md`) for exactly how that's detected and retried without any duplicate-payout risk.
 
+**2026-09-05: personal vault withdrawals now check the float proactively, before it ever reaches Paystack.** Rather than only reacting to `insufficient_balance` after a transfer attempt fails, `PATCH /admin/withdrawals/:id/approve` calls Paystack's `GET /balance` first — if the float can't cover the payout, the admin approving it is told immediately and every `super_admin` is alerted by SMS/email to top up, instead of the request silently sitting until a scheduled retry finds it. This doesn't replace the reactive retry-queue above (a race between the balance check and the transfer call still falls back to it), it just closes the gap where a *known-empty* float used to only surface after someone tried anyway. See "Every withdrawal now requires admin approval" under Sprint 02 below for the full withdrawal-approval design.
+
 ## Implemented so far — Sprint 01 (Foundation, Auth & Password Recovery)
 
 Full spec: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_01_FOUNDATION_AUTH.md`
@@ -171,7 +179,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 | GET | `/api/v1/vaults/personal` | Bearer token | Fetch the caller's vault, including current balance |
 | PATCH | `/api/v1/vaults/personal` | Bearer token | Edit `title`/`target_amount`/`maturity_date` — never `contributed_amount` (the real balance), which only ever moves through deposits/withdrawals/transfers |
 | POST | `/api/v1/vaults/personal/withdraw` | Bearer token + approved | Step 1: request a withdrawal — validates amount/balance and sends an OTP; no money moves yet |
-| POST | `/api/v1/vaults/personal/withdraw/confirm` | Bearer token + approved | Step 2: confirm the OTP and execute the withdrawal to the caller's MoMo wallet, GH₵1.00 flat fee |
+| POST | `/api/v1/vaults/personal/withdraw/confirm` | Bearer token + approved | Step 2: confirm the OTP, reserve the balance, and file the withdrawal for admin review (`status: awaiting_admin_approval`) — GH₵1.00 flat fee. No gateway call yet; see `/admin/withdrawals/*` below, which is where the Paystack transfer now actually happens |
 | POST | `/api/v1/payments/deposit/initialize` | Bearer token + approved | Initialize a MoMo deposit push prompt, 1.95% fee added on top |
 | POST | `/api/v1/payments/deposit/submit-otp` | Bearer token + approved | Step 2 for a deposit stuck at Paystack's `send_otp` status — submits the OTP Paystack itself sent, so the charge can proceed |
 | POST | `/api/v1/webhooks/paystack` | Gateway signature | Settles deposits/withdrawals from Paystack charge/transfer events |
@@ -185,6 +193,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - One personal vault per user is enforced at the DB level (`idx_one_personal_vault_per_user`), not just in application code.
 - **Fix: a gateway-rejected charge/transfer was invisible in server logs.** Every Paystack `!response.ok` branch (deposit charge, transfer-recipient creation, transfer initiation — and the cron bulk-payout equivalents in Sprint 04) already returned Paystack's real error to the client in a `gateway` field, but never logged it server-side. Found while investigating a production "Failed to initialize MoMo deposit" report from Vercel logs that turned out to show nothing but a generic `res 502` — the actual Paystack rejection reason only ever existed in the client's own response body. Fixed — every one of those branches now calls `req.log.error({ gatewayStatus, gateway }, ...)` before responding, so the real reason shows up directly in Vercel logs (or local pino output) going forward, not just in the API response.
 - **Withdrawal is now OTP-confirmed, two-step.** `POST /vaults/personal/withdraw` only validates and requests (sends an OTP, moves no money); `POST /vaults/personal/withdraw/confirm` takes `{ otp }` and executes the actual reserve-then-refund-on-failure flow, using the server-stored pending amount (never a client-supplied one). Defense-in-depth against a stolen/leaked bearer token being enough on its own to drain a vault — same OTP mechanism (`utils/otp.js`, factored out of `authController.js`) and `SMS_SANDBOX_MODE` convention (`data.sandbox_otp`) already used for registration/password-reset. Live-tested: wrong OTP rejected with balance untouched, correct OTP withdraws exactly once, a replayed OTP is rejected (not a double-withdrawal), over-balance requests still rejected at step 1. See `SPRINT_02_PERSONAL_SUSU_PAYMENTS.md`.
+- **Every withdrawal now requires admin approval before Paystack ever sees it (2026-09-05).** `confirmWithdrawal` still reserves the balance immediately, but inserts the transaction as `awaiting_admin_approval` instead of calling Paystack directly. The actual transfer moves to `adminController.approveWithdrawal` (`PATCH /admin/withdrawals/:id/approve`), which checks the live Paystack floating balance (`paystack.getBalance`, new) FIRST — if it can't cover the payout, nothing is touched (the request stays retryable) and every `super_admin` gets an SMS + email alert (`utils/adminAlerts.js`, new) to top up. If it can, the transaction is atomically flipped `awaiting_admin_approval -> pending` (a second concurrent/duplicate approve finds 0 rows and 409s) and the exact same createTransferRecipient/initiateTransfer/refund-on-failure logic the old direct-withdrawal flow used runs immediately — so once funded, approval-to-payout is instant, with no cron/batch delay. `PATCH /admin/withdrawals/:id/reject` refunds the reservation via the existing `refundFailedDebit` helper (now also matches `awaiting_admin_approval`, not just `pending`). New `tx_status` value `awaiting_admin_approval` — see the schema note near the top of this file for the manual `ALTER TYPE` needed on an existing database. Live-tested: sufficient-balance approval pays out and updates `gateway_transfer_code`; insufficient-balance approval alerts admins and leaves the request untouched; reject refunds in full; double-approve/double-reject both 400 instead of double-handling funds.
 
 ## Implemented so far — Sprint 03 (Goal-Based Syndicates & Group Admin Gates)
 
@@ -199,6 +208,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 | GET | `/api/v1/vaults/group/discover?search=` | Bearer token | Find joinable groups by (partial, case-insensitive) title, to get an id to join with — excludes groups the caller already has any membership row in |
 | GET | `/api/v1/vaults/group/:id` | Group member | Dashboard: dynamic total target, dynamic pool balance, active members |
 | PATCH | `/api/v1/vaults/group/:id` | Group owner | Edit `title`/`maturity_date` — individual members' `target_amount` is untouched |
+| PATCH | `/api/v1/vaults/group/:id/target` | Group member (active) | Edit the caller's own `target_amount` within the group (2026-09-05) — same self-service editing the personal vault already had |
 | POST | `/api/v1/vaults/group/:id/join` | Bearer token | Request membership with an individual target — starts `pending` |
 | GET | `/api/v1/vaults/group/:id/members/pending` | Group admin | List pending membership requests |
 | PATCH | `/api/v1/vaults/group/:id/members/:userId/status` | Group admin | Approve (`active`) or reject a pending request |
@@ -209,6 +219,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - Total target and pool balance are **computed on every read** from `SUM(...) FILTER (WHERE status = 'active')` over `vault_members` — never stored, so a pending member's target is correctly excluded until approved. Live-verified totals updating the instant a join is approved.
 - Pending members can view the group dashboard (only *deposits*, out of scope this sprint, are restricted to active members) — they see their own `your_membership.status` so the client can render an awaiting-approval state.
 - Approve/reject only consumes a `pending` row (`UPDATE ... WHERE status = 'pending'`); re-approving an already-active member returns 404, not a silent success.
+- **`GET /vaults/group/:id` and `GET /vaults/group/:id/members/pending` now also return `is_approved` per member (2026-09-05)** — the same "verified" flag `GET /users/me` exposes, joined onto every member row so a client can render a verified badge next to a member's name without a second lookup.
 
 ## Implemented so far — Sprint 04 (Zero-Fee Internal Transfers & Vercel Serverless Crons)
 
@@ -219,7 +230,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
 | POST | `/api/v1/transfers/internal` | Bearer token + approved | Move Personal Susu balance into a Group the caller actively belongs to — zero fee, no MoMo call |
-| GET | `/api/v1/cron/vault-payouts` | Vercel Cron Secret | Find matured vaults, queue GH₵1.00-fee payouts per active member, trigger a Paystack bulk transfer |
+| GET | `/api/v1/cron/vault-payouts` | Vercel Cron Secret | Find matured vaults (personal and group), queue GH₵1.00-fee payouts per active member, check the live Paystack balance can cover the batch, then trigger a bulk transfer |
 | GET | `/api/v1/cron/retry-payouts` | Vercel Cron Secret | Retry any withdrawal/payout Paystack rejected for insufficient balance, using the same reference; also reconciles stale pending deposits directly against Paystack (see "Known Gaps" below) |
 
 ### Key implementation details
@@ -229,6 +240,7 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 - Live Paystack testing surfaced a real merchant-account constraint (not a code issue): bulk transfers require disabling "Transfer Confirmation" OTP in the Paystack dashboard. The refund-on-failure path was confirmed correct against this real failure.
 - Cron auth uses `crypto.timingSafeEqual` against `CRON_SECRET`, the same constant-time pattern as the Paystack webhook signature check.
 - **Payout retry queue for insufficient Paystack Balance.** Instant withdrawals are funded from a Paystack Balance float (not T+1 merchant settlement — see "Instant Withdrawal & Floating Balance" above), which can run dry between top-ups. A transfer rejected with Paystack's `code: "insufficient_balance"` (`utils/paystack.js`'s `isInsufficientBalance`) is now left `pending` — reserved, not refunded — instead of being treated like any other (permanent) rejection. `transactions.gateway_transfer_code` (new column) is set only once Paystack actually accepts a transfer, so `status = 'pending' AND gateway_transfer_code IS NULL` unambiguously identifies "safe to retry with the same reference." `GET /cron/retry-payouts` retries exactly that set daily (`vercel.json`); other, genuinely permanent failures still refund via the existing `refundFailedDebit`. Live-tested end-to-end, including the real Paystack webhook settling a retried transfer. See `SPRINT_04_INTERNAL_TRANSFERS_CRONS.md`.
+- **Maturity payouts (personal and group vaults) now check the float proactively too (2026-09-05), and stay fully automatic.** Unlike personal vault withdrawals (which now require admin approval — see Sprint 02/05 below), a matured vault's payout is never gated on a human — that's unchanged. What's new: right before `initiateBulkTransfer`, `processVaultPayouts` sums the batch's total payout and calls `paystack.getBalance()` — if the float can't cover it, the bulk call is skipped entirely (not even attempted) and every `super_admin` gets an SMS/email alert naming the exact shortfall, reusing the same `utils/adminAlerts.js` helper the withdrawal-approval flow uses. Everything stays reserved (`pending`, `gateway_transfer_code IS NULL`) exactly as the existing reactive `insufficient_balance` handling already left it, so `GET /cron/retry-payouts` still picks it up once funded — this only adds an earlier, alerted detection point, it doesn't change the retry mechanics. The reactive branch (a race: the pre-check passed but the balance ran out before the real transfer landed) and `retryPendingPayouts`'s own still-insufficient case now alert too — the retry cron sends one alert per run (not one per transaction) summing everything still stuck. Live-tested: a known-empty balance skips the bulk call and leaves reservations queued without ever hitting Paystack.
 
 ## Implemented so far — Sprint 05 (Platform Operations & Super Admin Controls)
 
@@ -243,6 +255,9 @@ Full spec + implementation notes: `sprints/SieSika_V1.1_Sprint_MD_Files/SPRINT_0
 | PATCH | `/api/v1/admin/users/:id/suspend` | Super Admin | Freeze/unfreeze an account |
 | GET | `/api/v1/admin/transactions` | Super Admin | Full transaction history, every user/status — `q`, `status`, `tx_type`, `limit`, `offset` |
 | GET | `/api/v1/admin/transactions/failed` | Super Admin | Failed/pending transactions, each enriched with a live Paystack gateway lookup |
+| GET | `/api/v1/admin/withdrawals/pending` | Super Admin | List personal vault withdrawals awaiting approval (2026-09-05) — `limit`, `offset` |
+| PATCH | `/api/v1/admin/withdrawals/:id/approve` | Super Admin | Approve — checks the live Paystack balance first; pays out instantly if funded, else alerts admins and leaves it retryable |
+| PATCH | `/api/v1/admin/withdrawals/:id/reject` | Super Admin | Reject — refunds the reserved amount back to the member's vault; `{ reason? }` |
 
 ### Key implementation details
 - Suspension enforcement needed no new code — `verifyToken` has blocked suspended users from every authenticated route since Sprint 01. This sprint just adds the endpoint to actually set the flag. Live-tested: a suspended user is rejected at login itself.

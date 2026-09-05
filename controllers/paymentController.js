@@ -257,9 +257,12 @@ const requestWithdrawal = async (req, res) => {
 };
 
 /**
- * Confirm a previously requested withdrawal — step 2 of 2. Validates the OTP, then performs
- * the actual reserve-then-refund-on-failure flow against the *server-stored* pending amount
- * (never a client-supplied one, so a tampered/replayed amount can't slip through).
+ * Confirm a previously requested withdrawal — step 2 of 2. Validates the OTP against the
+ * *server-stored* pending amount (never a client-supplied one, so a tampered/replayed amount
+ * can't slip through), reserves the balance, and files it for admin approval. No gateway call
+ * happens here — every personal vault withdrawal is now reviewed by an admin before any money
+ * moves; see adminController.approveWithdrawal, which is where the Paystack transfer this
+ * function used to make directly now happens (instantly, once approved).
  * POST /api/v1/vaults/personal/withdraw/confirm
  */
 const confirmWithdrawal = async (req, res) => {
@@ -345,7 +348,7 @@ const confirmWithdrawal = async (req, res) => {
       try {
         await client.query(
           `INSERT INTO transactions (user_id, source_vault_id, amount, gateway_fee, tx_type, status, gateway_reference, idempotency_key)
-           VALUES ($1, $2, $3, $4, 'momo_withdrawal', 'pending', $5, $6)`,
+           VALUES ($1, $2, $3, $4, 'momo_withdrawal', 'awaiting_admin_approval', $5, $6)`,
           [userId, vaultId, requestedAmount, WITHDRAWAL_FEE_FLAT, reference, idempotencyKey]
         );
       } catch (insertError) {
@@ -374,76 +377,20 @@ const confirmWithdrawal = async (req, res) => {
       return res.status(200).json(replayResponse(idempotencyReplay));
     }
 
-    // Balance is now reserved for this payout. From here, any gateway failure must refund it.
+    // Balance is now reserved. No gateway call here — an admin must approve this withdrawal
+    // (GET/PATCH /api/v1/admin/withdrawals/...) before the Paystack transfer fires. Approval
+    // itself checks the live Paystack balance and pays out immediately when there's cover.
     const netPayout = round2(requestedAmount - WITHDRAWAL_FEE_FLAT);
-
-    const recipientResponse = await paystack.createTransferRecipient({
-      name: user.full_name,
-      phone: user.phone_number,
-      momoNetwork: user.momo_network,
-    });
-
-    if (!recipientResponse.ok) {
-      req.log.error(
-        { gatewayStatus: recipientResponse.status, gateway: recipientResponse.data },
-        'Paystack Create Transfer Recipient Failed'
-      );
-      await refundFailedDebit(reference, requestedAmount, vaultId, userId, recipientResponse.data && recipientResponse.data.message);
-      return res.status(502).json({
-        success: false,
-        message: 'Failed to register payout recipient with the payment gateway.',
-        gateway: recipientResponse.data,
-      });
-    }
-    const recipientCode = recipientResponse.data.data.recipient_code;
-
-    const transferResponse = await paystack.initiateTransfer({
-      amountCedis: netPayout,
-      recipientCode,
-      reference,
-      reason: 'SieSika Susu Withdrawal',
-    });
-
-    if (!transferResponse.ok) {
-      req.log.error(
-        { gatewayStatus: transferResponse.status, gateway: transferResponse.data },
-        'Paystack Initiate Transfer Failed'
-      );
-
-      // Insufficient Paystack Balance is a temporary liquidity problem, not a permanently
-      // invalid transfer — refunding it would undo a withdrawal the platform still owes the
-      // user. Leave it reserved and pending; the payout-retry cron will pick it up (matched
-      // by status='pending' AND gateway_transfer_code IS NULL) once the balance recovers.
-      if (paystack.isInsufficientBalance(transferResponse.data)) {
-        return res.status(200).json({
-          success: true,
-          message: 'Withdrawal accepted and queued — funds are temporarily unavailable at the gateway and will pay out automatically once available.',
-          data: { reference, requested_amount: requestedAmount, gateway_fee: WITHDRAWAL_FEE_FLAT, net_payout: netPayout, queued: true },
-        });
-      }
-
-      await refundFailedDebit(reference, requestedAmount, vaultId, userId, transferResponse.data && transferResponse.data.message);
-      return res.status(502).json({
-        success: false,
-        message: 'Failed to initiate MoMo payout with the payment gateway.',
-        gateway: transferResponse.data,
-      });
-    }
-
-    await db.query(
-      `UPDATE transactions SET gateway_transfer_code = $1 WHERE gateway_reference = $2`,
-      [transferResponse.data.data && transferResponse.data.data.transfer_code, reference]
-    );
 
     return res.status(200).json({
       success: true,
-      message: 'Withdrawal initiated. Funds settle once the gateway confirms the transfer.',
+      message: 'Withdrawal request submitted and is awaiting admin approval. Funds pay out automatically the moment it is approved.',
       data: {
         reference,
         requested_amount: requestedAmount,
         gateway_fee: WITHDRAWAL_FEE_FLAT,
         net_payout: netPayout,
-        gateway_status: transferResponse.data.data && transferResponse.data.data.status,
+        status: 'awaiting_admin_approval',
       },
     });
   } catch (error) {
@@ -456,8 +403,11 @@ const refundFailedDebit = async (reference, amount, vaultId, userId, reason) => 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
+    // Matches both a transfer-time failure ('pending', the flow at every other call site) and
+    // an admin rejecting a withdrawal that never got past review ('awaiting_admin_approval',
+    // adminController.rejectWithdrawal) — either way the reservation below must be undone.
     await client.query(
-      `UPDATE transactions SET status = 'failed', failure_reason = $2 WHERE gateway_reference = $1 AND status = 'pending'`,
+      `UPDATE transactions SET status = 'failed', failure_reason = $2 WHERE gateway_reference = $1 AND status IN ('pending', 'awaiting_admin_approval')`,
       [reference, reason || null]
     );
     await client.query(

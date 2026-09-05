@@ -44,6 +44,7 @@ const toBankCode = (momoNetwork) => {
 };
 
 const toPesewas = (amountCedis) => Math.round(Number(amountCedis) * 100);
+const toCedis = (amountPesewas) => Number(amountPesewas) / 100;
 
 const paystackRequest = async (path, options = {}) => {
   const response = await fetch(`${PAYSTACK_BASE_URL}${path}`, {
@@ -117,6 +118,12 @@ const initiateTransfer = ({ amountCedis, recipientCode, reference, reason }) => 
 const verifyChargeStatus = (reference) => paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`);
 const verifyTransferStatus = (reference) => paystackRequest(`/transfer/verify/${encodeURIComponent(reference)}`);
 
+// The merchant's own Paystack floating balance — one entry per currency the integration
+// holds (a Ghana integration carries a single 'GHS' entry). Used before an admin approves a
+// personal vault withdrawal, so approval never blindly submits a transfer the balance can't
+// cover — see adminController.approveWithdrawal.
+const getBalance = () => paystackRequest('/balance');
+
 // transfers: [{ amountCedis, recipientCode, reference, reason }, ...]
 const initiateBulkTransfer = (transfers) => {
   return paystackRequest('/transfer/bulk', {
@@ -165,6 +172,7 @@ module.exports = {
   toProviderCode,
   toBankCode,
   toPesewas,
+  toCedis,
   chargeMomo,
   submitChargeOtp,
   createTransferRecipient,
@@ -172,6 +180,7 @@ module.exports = {
   initiateBulkTransfer,
   verifyChargeStatus,
   verifyTransferStatus,
+  getBalance,
   verifyWebhookSignature,
   isInsufficientBalance,
 };

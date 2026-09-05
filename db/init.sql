@@ -7,7 +7,7 @@ CREATE TYPE vault_type AS ENUM ('personal', 'group');
 CREATE TYPE member_role AS ENUM ('owner', 'admin', 'member');
 CREATE TYPE member_status AS ENUM ('pending', 'active', 'rejected', 'locked');
 CREATE TYPE tx_type AS ENUM ('momo_deposit', 'momo_withdrawal', 'internal_transfer', 'final_payout');
-CREATE TYPE tx_status AS ENUM ('pending', 'success', 'failed');
+CREATE TYPE tx_status AS ENUM ('pending', 'success', 'failed', 'awaiting_admin_approval');
 
 -- 1. Users Table (Updated with OTP columns)
 CREATE TABLE users (

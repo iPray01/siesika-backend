@@ -2,6 +2,10 @@ const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const logger = require('../utils/logger');
 const { clampInt, isValidUuid } = require('../utils/validators');
+const { refundFailedDebit } = require('./paymentController');
+const { alertAdminsInsufficientBalance } = require('../utils/adminAlerts');
+
+const round2 = (n) => Math.round(Number(n) * 100) / 100;
 
 /**
  * List users pending admin approval — a decision (approved or rejected) removes a user
@@ -310,7 +314,7 @@ const listAllTransactions = async (req, res) => {
       params.push(`%${q}%`);
       conditions.push(`(u.full_name ILIKE $${params.length} OR u.phone_number ILIKE $${params.length})`);
     }
-    if (status && ['pending', 'success', 'failed'].includes(status)) {
+    if (status && ['pending', 'success', 'failed', 'awaiting_admin_approval'].includes(status)) {
       params.push(status);
       conditions.push(`t.status = $${params.length}`);
     }
@@ -395,6 +399,217 @@ const listFailedTransactions = async (req, res) => {
   }
 };
 
+/**
+ * List personal vault withdrawals awaiting admin review — every OTP-confirmed withdrawal
+ * lands here first; nothing reaches Paystack until one of the two endpoints below acts on it.
+ * GET /api/v1/admin/withdrawals/pending
+ */
+const listPendingWithdrawals = async (req, res) => {
+  try {
+    const limit = clampInt(req.query.limit, { min: 1, max: 100, fallback: 50 });
+    const offset = clampInt(req.query.offset, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+
+    const result = await db.query(
+      `SELECT t.id, t.user_id, u.full_name, u.phone_number, u.momo_network,
+              t.amount, t.gateway_fee, t.gateway_reference, t.created_at
+       FROM transactions t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.tx_type = 'momo_withdrawal' AND t.status = 'awaiting_admin_approval'
+       ORDER BY t.created_at ASC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+
+    const countResult = await db.query(
+      `SELECT COUNT(*) AS total FROM transactions WHERE tx_type = 'momo_withdrawal' AND status = 'awaiting_admin_approval'`
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: result.rows,
+      pagination: { total: Number(countResult.rows[0].total), limit, offset },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'List Pending Withdrawals Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Approve a personal vault withdrawal. Checks the live Paystack floating balance FIRST — if
+ * it can't cover the payout, nothing is touched (the request stays awaiting_admin_approval so
+ * this can simply be retried once funded) and every super_admin is alerted to top up. If it
+ * can, the transaction is atomically flipped to 'pending' (guards against a double-approve
+ * race — a second call finds 0 rows and 409s) and the Paystack transfer fires immediately,
+ * reusing the exact reserve/refund/insufficient-balance handling the old direct-withdrawal
+ * flow used, since 'pending' + gateway_transfer_code is exactly what settleDebit and the
+ * payout-retry cron already expect.
+ * PATCH /api/v1/admin/withdrawals/:id/approve
+ */
+const approveWithdrawal = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
+    }
+
+    const txResult = await db.query(
+      `SELECT t.id, t.user_id, t.source_vault_id, t.amount, t.gateway_fee, t.gateway_reference, t.status,
+              u.full_name, u.phone_number, u.momo_network
+       FROM transactions t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.id = $1 AND t.tx_type = 'momo_withdrawal'`,
+      [id]
+    );
+    if (txResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
+    }
+    const tx = txResult.rows[0];
+    if (tx.status !== 'awaiting_admin_approval') {
+      return res.status(400).json({ success: false, message: `This withdrawal is already ${tx.status} — nothing to approve.` });
+    }
+
+    const netPayout = round2(Number(tx.amount) - Number(tx.gateway_fee));
+
+    const balanceResponse = await paystack.getBalance();
+    const ghsEntry = balanceResponse.ok
+      ? (balanceResponse.data.data || []).find((b) => b.currency === 'GHS')
+      : null;
+    const availableCedis = ghsEntry ? paystack.toCedis(ghsEntry.balance) : null;
+
+    if (availableCedis === null || availableCedis < netPayout) {
+      if (!balanceResponse.ok) {
+        req.log.error({ gatewayStatus: balanceResponse.status, gateway: balanceResponse.data }, 'Paystack Get Balance Failed');
+      }
+      await alertAdminsInsufficientBalance(req.log, { neededCedis: netPayout, availableCedis, subject: `withdrawal ${tx.gateway_reference}` });
+      return res.status(200).json({
+        success: true,
+        approved: false,
+        message: 'Paystack balance is insufficient to pay this out right now. Every admin has been alerted to top up — approve again once funded.',
+        data: { reference: tx.gateway_reference, needed: netPayout, available_balance: availableCedis },
+      });
+    }
+
+    // Atomic guard: only proceeds if this row is still awaiting approval, so two admins
+    // approving the same request at once can't both fire a transfer.
+    const claimResult = await db.query(
+      `UPDATE transactions SET status = 'pending' WHERE id = $1 AND status = 'awaiting_admin_approval' RETURNING id`,
+      [tx.id]
+    );
+    if (claimResult.rows.length === 0) {
+      return res.status(409).json({ success: false, message: 'This withdrawal was already approved or rejected by another admin action.' });
+    }
+
+    const recipientResponse = await paystack.createTransferRecipient({
+      name: tx.full_name,
+      phone: tx.phone_number,
+      momoNetwork: tx.momo_network,
+    });
+
+    if (!recipientResponse.ok) {
+      req.log.error(
+        { gatewayStatus: recipientResponse.status, gateway: recipientResponse.data },
+        'Paystack Create Transfer Recipient Failed (withdrawal approval)'
+      );
+      await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, recipientResponse.data && recipientResponse.data.message);
+      return res.status(502).json({
+        success: false,
+        message: 'Failed to register payout recipient with the payment gateway.',
+        gateway: recipientResponse.data,
+      });
+    }
+
+    const transferResponse = await paystack.initiateTransfer({
+      amountCedis: netPayout,
+      recipientCode: recipientResponse.data.data.recipient_code,
+      reference: tx.gateway_reference,
+      reason: 'SieSika Susu Withdrawal',
+    });
+
+    if (!transferResponse.ok) {
+      req.log.error(
+        { gatewayStatus: transferResponse.status, gateway: transferResponse.data },
+        'Paystack Initiate Transfer Failed (withdrawal approval)'
+      );
+
+      // Balance check above passed but a concurrent transfer consumed it before this one
+      // landed — leave it reserved and 'pending' (gateway_transfer_code still NULL) so the
+      // existing payout-retry cron picks it up once the balance recovers, exactly like every
+      // other insufficient-balance case in this codebase.
+      if (paystack.isInsufficientBalance(transferResponse.data)) {
+        await alertAdminsInsufficientBalance(req.log, { neededCedis: netPayout, availableCedis, subject: `withdrawal ${tx.gateway_reference}` });
+        return res.status(200).json({
+          success: true,
+          approved: false,
+          message: 'Approved, but the gateway balance ran out before the transfer landed — queued for automatic retry, and admins have been alerted to top up.',
+          data: { reference: tx.gateway_reference, queued: true },
+        });
+      }
+
+      await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, transferResponse.data && transferResponse.data.message);
+      return res.status(502).json({
+        success: false,
+        message: 'Failed to initiate MoMo payout with the payment gateway.',
+        gateway: transferResponse.data,
+      });
+    }
+
+    await db.query(
+      `UPDATE transactions SET gateway_transfer_code = $1 WHERE gateway_reference = $2`,
+      [transferResponse.data.data && transferResponse.data.data.transfer_code, tx.gateway_reference]
+    );
+
+    return res.status(200).json({
+      success: true,
+      approved: true,
+      message: 'Withdrawal approved. Payout initiated instantly — funds settle once the gateway confirms the transfer.',
+      data: { reference: tx.gateway_reference, net_payout: netPayout },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Approve Withdrawal Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
+ * Reject a personal vault withdrawal still awaiting approval — refunds the reserved balance
+ * back to the member's vault and marks the transaction failed. Mirrors rejectUser's shape.
+ * PATCH /api/v1/admin/withdrawals/:id/reject
+ */
+const rejectWithdrawal = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason } = req.body;
+    if (!isValidUuid(id)) {
+      return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
+    }
+
+    const txResult = await db.query(
+      `SELECT id, user_id, source_vault_id, amount, status, gateway_reference
+       FROM transactions WHERE id = $1 AND tx_type = 'momo_withdrawal'`,
+      [id]
+    );
+    if (txResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
+    }
+    const tx = txResult.rows[0];
+    if (tx.status !== 'awaiting_admin_approval') {
+      return res.status(400).json({ success: false, message: `This withdrawal is already ${tx.status} — nothing to reject.` });
+    }
+
+    await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, reason || 'Rejected by admin');
+
+    return res.status(200).json({
+      success: true,
+      message: 'Withdrawal rejected. The reserved amount was returned to the member’s vault.',
+      data: { reference: tx.gateway_reference },
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Reject Withdrawal Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
 module.exports = {
   listPendingUsers,
   approveUser,
@@ -404,4 +619,7 @@ module.exports = {
   suspendUser,
   listAllTransactions,
   listFailedTransactions,
+  listPendingWithdrawals,
+  approveWithdrawal,
+  rejectWithdrawal,
 };

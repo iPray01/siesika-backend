@@ -4,17 +4,25 @@ const db = require('../../config/db');
 const { uniquePhone, uniqueUsername, uniqueEmail, cleanupUser, clearAuthRateLimit } = require('../helpers/testUtils');
 
 // Only the network-calling functions the cron paths touch are mocked. See
-// tests/README.md "Paystack-calling paths".
+// tests/README.md "Paystack-calling paths". getBalance is new — it gates the proactive
+// balance check both cron endpoints now run before dispersing/retrying real money.
 jest.mock('../../utils/paystack', () => ({
   ...jest.requireActual('../../utils/paystack'),
   createTransferRecipient: jest.fn(),
   initiateTransfer: jest.fn(),
   initiateBulkTransfer: jest.fn(),
   verifyChargeStatus: jest.fn(),
+  getBalance: jest.fn(),
 }));
 const paystack = require('../../utils/paystack');
 
 const CRON_SECRET = process.env.CRON_SECRET;
+
+// GH₵1,000,000 and GH₵1.00 in pesewas — a default sufficient balance so every pre-existing
+// test below (none of which care about the balance check itself) keeps passing unchanged.
+// jest.clearAllMocks() in beforeEach clears call history, not this implementation.
+const sufficientBalance = { ok: true, status: 200, data: { data: [{ currency: 'GHS', balance: 100000000 }] } };
+const insufficientBalance = { ok: true, status: 200, data: { data: [{ currency: 'GHS', balance: 100 }] } };
 
 describe('GET /cron/vault-payouts and /cron/retry-payouts (integration, mocked Paystack transfer)', () => {
   const phone = uniquePhone();
@@ -49,6 +57,7 @@ describe('GET /cron/vault-payouts and /cron/retry-payouts (integration, mocked P
 
   beforeEach(() => {
     jest.clearAllMocks();
+    paystack.getBalance.mockResolvedValue(sufficientBalance);
   });
 
   afterAll(async () => {
@@ -153,6 +162,29 @@ describe('GET /cron/vault-payouts and /cron/retry-payouts (integration, mocked P
 
       const member = await db.query(`SELECT contributed_amount FROM vault_members WHERE vault_id = $1`, [vaultId]);
       expect(Number(member.rows[0].contributed_amount)).toBe(12);
+    });
+
+    // The payout stays fully automatic — no admin approval — but a KNOWN-empty float is now
+    // caught before ever calling the gateway, not just reactively after a rejection.
+    test('a known-insufficient Paystack balance skips the bulk call entirely and leaves the reservation queued', async () => {
+      const vaultId = await createMaturedGroupVault(18);
+      paystack.createTransferRecipient.mockResolvedValueOnce({ ok: true, status: 200, data: { data: { recipient_code: 'RCP_CRON_4' } } });
+      paystack.getBalance.mockResolvedValueOnce(insufficientBalance);
+
+      const res = await request(app).get('/api/v1/cron/vault-payouts').set('Authorization', `Bearer ${CRON_SECRET}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.bulk_queued_pending_retry).toBe(1);
+      expect(paystack.initiateBulkTransfer).not.toHaveBeenCalled(); // never even attempted
+
+      const member = await db.query(`SELECT contributed_amount FROM vault_members WHERE vault_id = $1`, [vaultId]);
+      expect(Number(member.rows[0].contributed_amount)).toBe(0); // still reserved, not refunded
+
+      const tx = await db.query(
+        `SELECT status, gateway_transfer_code FROM transactions WHERE source_vault_id = $1 AND tx_type = 'final_payout'`,
+        [vaultId]
+      );
+      expect(tx.rows[0]).toMatchObject({ status: 'pending', gateway_transfer_code: null }); // picked up by the retry cron
     });
   });
 

@@ -3,9 +3,22 @@ const db = require('../config/db');
 const paystack = require('../utils/paystack');
 const { WITHDRAWAL_FEE_FLAT } = require('../config/fees');
 const { refundFailedDebit, settleDeposit } = require('./paymentController');
+const { alertAdminsInsufficientBalance } = require('../utils/adminAlerts');
 const logger = require('../utils/logger');
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
+
+// Live Paystack floating balance in cedis for the GHS currency, or null if the lookup
+// itself failed — callers treat null the same as "can't cover it" (never disperse blind).
+const getGhsBalanceCedis = async (log) => {
+  const balanceResponse = await paystack.getBalance();
+  if (!balanceResponse.ok) {
+    log.error({ gatewayStatus: balanceResponse.status, gateway: balanceResponse.data }, 'Paystack Get Balance Failed');
+    return null;
+  }
+  const ghsEntry = (balanceResponse.data.data || []).find((b) => b.currency === 'GHS');
+  return ghsEntry ? paystack.toCedis(ghsEntry.balance) : null;
+};
 
 // Reserves one beneficiary's full balance and records a pending payout transaction.
 // Atomic per beneficiary so one failure doesn't block the rest of the batch.
@@ -118,6 +131,33 @@ const processVaultPayouts = async (req, res) => {
       });
     }
 
+    // Proactive check — every maturity payout stays fully automatic (no admin approval, unlike
+    // personal vault withdrawals), but there's no point firing a bulk transfer we already know
+    // Paystack's float can't cover. Skips straight to the same "queued, will retry" outcome the
+    // reactive branch below already produces, and alerts admins with the exact top-up amount
+    // instead of leaving the shortfall to surface only when someone happens to check.
+    const batchTotalCedis = round2(bulkTransfers.reduce((sum, t) => sum + t.amountCedis, 0));
+    const availableCedis = await getGhsBalanceCedis(req.log);
+
+    if (availableCedis === null || availableCedis < batchTotalCedis) {
+      await alertAdminsInsufficientBalance(req.log, {
+        neededCedis: batchTotalCedis,
+        availableCedis,
+        subject: `a batch of ${bulkTransfers.length} maturity payout(s)`,
+      });
+      return res.status(200).json({
+        success: true,
+        message: 'Maturity payouts queued but the Paystack balance can’t cover this batch — admins have been alerted to top up. Everything stays reserved and pays out automatically once funded.',
+        data: {
+          queued: queued.length,
+          bulk_queued_pending_retry: bulkTransfers.length,
+          needed: batchTotalCedis,
+          available_balance: availableCedis,
+          recipient_failures: recipientFailures,
+        },
+      });
+    }
+
     const bulkResponse = await paystack.initiateBulkTransfer(bulkTransfers);
 
     if (!bulkResponse.ok) {
@@ -129,11 +169,17 @@ const processVaultPayouts = async (req, res) => {
       // Insufficient Paystack Balance is a temporary liquidity problem, not a permanently
       // invalid batch — refunding would undo payouts the platform still owes. Leave every
       // reservation as-is (pending, gateway_transfer_code still NULL); the payout-retry cron
-      // targets exactly that set once the balance recovers.
+      // targets exactly that set once the balance recovers. The proactive check above passed
+      // moments ago, so this means a race — something else drew down the float in between.
       if (paystack.isInsufficientBalance(bulkResponse.data)) {
+        await alertAdminsInsufficientBalance(req.log, {
+          neededCedis: batchTotalCedis,
+          availableCedis,
+          subject: `a batch of ${bulkTransfers.length} maturity payout(s)`,
+        });
         return res.status(200).json({
           success: true,
-          message: 'Maturity payouts queued but temporarily unavailable at the gateway — will pay out automatically once available.',
+          message: 'Maturity payouts queued but temporarily unavailable at the gateway — admins have been alerted to top up; will pay out automatically once available.',
           data: { queued: queued.length, bulk_queued_pending_retry: bulkTransfers.length, recipient_failures: recipientFailures },
         });
       }
@@ -270,6 +316,7 @@ const retryPendingPayouts = async (req, res) => {
 
     let succeeded = 0;
     let stillInsufficientBalance = 0;
+    let stillInsufficientTotalCedis = 0;
     let refunded = 0;
 
     for (const tx of pendingResult.rows) {
@@ -300,6 +347,7 @@ const retryPendingPayouts = async (req, res) => {
       if (!transferResponse.ok) {
         if (paystack.isInsufficientBalance(transferResponse.data)) {
           stillInsufficientBalance += 1;
+          stillInsufficientTotalCedis = round2(stillInsufficientTotalCedis + netPayout);
           continue;
         }
         req.log.error(
@@ -316,6 +364,17 @@ const retryPendingPayouts = async (req, res) => {
         [transferResponse.data.data && transferResponse.data.data.transfer_code, tx.id]
       );
       succeeded += 1;
+    }
+
+    // One alert for the whole pass, not one per transaction — a shortfall usually blocks
+    // several queued payouts at once, and nobody needs a dozen identical texts for it.
+    if (stillInsufficientBalance > 0) {
+      const availableCedis = await getGhsBalanceCedis(req.log);
+      await alertAdminsInsufficientBalance(req.log, {
+        neededCedis: stillInsufficientTotalCedis,
+        availableCedis,
+        subject: `${stillInsufficientBalance} queued payout(s) still awaiting retry`,
+      });
     }
 
     return res.status(200).json({
