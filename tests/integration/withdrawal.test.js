@@ -232,5 +232,25 @@ describe('Personal vault withdrawal — request, confirm, and admin approval (in
       const res = await reject(txId);
       expect(res.status).toBe(400);
     });
+
+    // Regression test for a real bug: reject used to read the status, then act on it as two
+    // separate steps with no atomic guard in between — so a reject racing a concurrent approve
+    // (which flips status to 'pending' the instant it starts a real Paystack transfer) could
+    // read the stale 'awaiting_admin_approval' value and still credit the vault, crediting the
+    // same money twice (refunded internally AND genuinely paid out via Paystack). Simulates the
+    // race's end state directly: a row already moved to 'pending' by a claim, regardless of how
+    // it got there, must never be refundable by reject.
+    test('reject never credits a transaction that is no longer awaiting_admin_approval, even mid-transfer', async () => {
+      const { id: txId } = await fileWithdrawal(45);
+      await db.query(`UPDATE transactions SET status = 'pending' WHERE id = $1`, [txId]);
+      const balanceBefore = await getBalance();
+
+      const res = await reject(txId);
+
+      expect(res.status).toBe(400);
+      expect(await getBalance()).toBe(balanceBefore); // no phantom refund
+      const tx = await db.query('SELECT status, failure_reason FROM transactions WHERE id = $1', [txId]);
+      expect(tx.rows[0]).toMatchObject({ status: 'pending', failure_reason: null }); // untouched
+    });
   });
 });

@@ -103,6 +103,12 @@ CREATE UNIQUE INDEX idx_one_personal_vault_per_user ON vaults(created_by) WHERE 
 -- has no effect on requests that don't supply one.
 CREATE UNIQUE INDEX idx_transactions_idempotency ON transactions(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
+-- One final_payout transaction per vault, ever — matches the intended design (a failed
+-- maturity payout goes to manual reconciliation, never an automatic re-queue). DB-level guard
+-- against two overlapping cron runs both queueing (and both debiting) the same vault's payout
+-- before either commits — see cronController.reservePayout.
+CREATE UNIQUE INDEX idx_one_final_payout_per_vault ON transactions(source_vault_id) WHERE tx_type = 'final_payout';
+
 -- 5. Rate Limit Windows Table
 -- Shared, DB-backed store for express-rate-limit — Vercel's serverless functions don't
 -- share the default in-memory store across instances, so counters would reset per cold

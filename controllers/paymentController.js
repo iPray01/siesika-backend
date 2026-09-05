@@ -403,18 +403,27 @@ const refundFailedDebit = async (reference, amount, vaultId, userId, reason) => 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
-    // Matches both a transfer-time failure ('pending', the flow at every other call site) and
-    // an admin rejecting a withdrawal that never got past review ('awaiting_admin_approval',
-    // adminController.rejectWithdrawal) — either way the reservation below must be undone.
-    await client.query(
+    // 'pending' covers every transfer-time failure (the flow at every current call site —
+    // approveWithdrawal, the maturity-payout cron, the payout-retry cron). 'awaiting_admin_approval'
+    // is kept here for any future caller that might refund a withdrawal before it's ever claimed
+    // by approve; adminController.rejectWithdrawal does NOT go through this function, precisely
+    // because it needs a narrower, exact-status atomic claim — see its own comment for why.
+    const claimResult = await client.query(
       `UPDATE transactions SET status = 'failed', failure_reason = $2 WHERE gateway_reference = $1 AND status IN ('pending', 'awaiting_admin_approval')`,
       [reference, reason || null]
     );
-    await client.query(
-      `UPDATE vault_members SET contributed_amount = contributed_amount + $1
-       WHERE vault_id = $2 AND user_id = $3`,
-      [amount, vaultId, userId]
-    );
+    // Only credit the balance if the status transition actually happened. Without this guard,
+    // calling this twice for the same reference (a caller bug, a retried webhook, anything)
+    // would silently credit the vault a second time for money only ever debited once — the
+    // second call's status UPDATE is a harmless no-op, but the balance credit below would still
+    // fire unconditionally were it not gated on rowCount.
+    if (claimResult.rowCount > 0) {
+      await client.query(
+        `UPDATE vault_members SET contributed_amount = contributed_amount + $1
+         WHERE vault_id = $2 AND user_id = $3`,
+        [amount, vaultId, userId]
+      );
+    }
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');

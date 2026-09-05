@@ -574,6 +574,16 @@ const approveWithdrawal = async (req, res) => {
 /**
  * Reject a personal vault withdrawal still awaiting approval — refunds the reserved balance
  * back to the member's vault and marks the transaction failed. Mirrors rejectUser's shape.
+ *
+ * The status transition and the balance credit both happen inside one atomic claim
+ * (`UPDATE ... WHERE status = 'awaiting_admin_approval'`), deliberately NOT via the shared
+ * refundFailedDebit (which also matches 'pending', on purpose, for approveWithdrawal's own
+ * post-claim failure paths). Without this exact guard, a reject racing a concurrent approve
+ * on the same request could read a stale 'awaiting_admin_approval' status, credit the vault,
+ * while the approve had already flipped it to 'pending' and was mid-flight on a REAL Paystack
+ * transfer — crediting the vault a second time for money that was also genuinely paid out.
+ * Found live: reported as a refund landing on top of a balance that was never actually
+ * deducted, i.e. exactly this double-credit.
  * PATCH /api/v1/admin/withdrawals/:id/reject
  */
 const rejectWithdrawal = async (req, res) => {
@@ -584,25 +594,54 @@ const rejectWithdrawal = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
     }
 
-    const txResult = await db.query(
-      `SELECT id, user_id, source_vault_id, amount, status, gateway_reference
-       FROM transactions WHERE id = $1 AND tx_type = 'momo_withdrawal'`,
+    const existsResult = await db.query(
+      `SELECT status FROM transactions WHERE id = $1 AND tx_type = 'momo_withdrawal'`,
       [id]
     );
-    if (txResult.rows.length === 0) {
+    if (existsResult.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Withdrawal request not found.' });
     }
-    const tx = txResult.rows[0];
-    if (tx.status !== 'awaiting_admin_approval') {
-      return res.status(400).json({ success: false, message: `This withdrawal is already ${tx.status} — nothing to reject.` });
-    }
 
-    await refundFailedDebit(tx.gateway_reference, tx.amount, tx.source_vault_id, tx.user_id, reason || 'Rejected by admin');
+    const client = await db.pool.connect();
+    let claimed;
+    try {
+      await client.query('BEGIN');
+
+      const claimResult = await client.query(
+        `UPDATE transactions SET status = 'failed', failure_reason = $2
+         WHERE id = $1 AND status = 'awaiting_admin_approval'
+         RETURNING user_id, source_vault_id, amount, gateway_reference`,
+        [id, reason || 'Rejected by admin']
+      );
+
+      if (claimResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        client.release();
+        return res.status(400).json({
+          success: false,
+          message: `This withdrawal is already ${existsResult.rows[0].status} — nothing to reject.`,
+        });
+      }
+
+      claimed = claimResult.rows[0];
+
+      await client.query(
+        `UPDATE vault_members SET contributed_amount = contributed_amount + $1 WHERE vault_id = $2 AND user_id = $3`,
+        [claimed.amount, claimed.source_vault_id, claimed.user_id]
+      );
+
+      await client.query('COMMIT');
+      client.release();
+    } catch (err) {
+      await client.query('ROLLBACK');
+      client.release();
+      throw err;
+    }
 
     return res.status(200).json({
       success: true,
       message: 'Withdrawal rejected. The reserved amount was returned to the member’s vault.',
-      data: { reference: tx.gateway_reference },
+      data: { reference: claimed.gateway_reference },
     });
   } catch (error) {
     req.log.error({ err: error }, 'Reject Withdrawal Error');

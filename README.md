@@ -40,6 +40,12 @@ Server runs at `http://localhost:5000`, root docs page at `http://localhost:5000
 > ALTER TYPE tx_status ADD VALUE IF NOT EXISTS 'awaiting_admin_approval';
 > ```
 > Without it, confirming a personal vault withdrawal fails with `invalid input value for enum tx_status`.
+>
+> A new unique index closes a double-debit race in the maturity-payout cron (see "Money-movement transaction safety audit" below). On an existing database:
+> ```sql
+> CREATE UNIQUE INDEX IF NOT EXISTS idx_one_final_payout_per_vault ON transactions(source_vault_id) WHERE tx_type = 'final_payout';
+> ```
+> Safe to run even if a vault somehow already has more than one `final_payout` row — the index creation will fail loudly (not silently corrupt data) if so, which itself would mean that vault needs manual reconciliation regardless.
 
 ### Environment variables
 See `.env.example` for the full list. Notable ones:
