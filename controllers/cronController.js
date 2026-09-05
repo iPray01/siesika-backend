@@ -22,21 +22,40 @@ const getGhsBalanceCedis = async (log) => {
 
 // Reserves one beneficiary's full balance and records a pending payout transaction.
 // Atomic per beneficiary so one failure doesn't block the rest of the batch.
+//
+// Insert the transaction FIRST, before touching the balance — idx_one_final_payout_per_vault
+// (db/init.sql) makes a second final_payout row for the same vault a unique-violation, so if
+// two overlapping cron runs (a manual trigger landing mid-schedule, a retried request, etc.)
+// both reach this function for the same vault, only the first actually debits anything; the
+// second's INSERT fails, is rolled back, and nothing is deducted. The caller-side "beneficiary
+// eligible for a payout" query has a TOCTOU gap between two concurrent runs (it only excludes
+// vaults with an EXISTING final_payout row, read before either run's insert lands) — this DB
+// constraint is what actually closes it, the same pattern idx_one_personal_vault_per_user uses
+// for personal vaults.
 const reservePayout = async (vaultId, userId, balance, reference) => {
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
 
+    try {
+      await client.query(
+        `INSERT INTO transactions (user_id, source_vault_id, amount, gateway_fee, tx_type, status, gateway_reference)
+         VALUES ($1, $2, $3, $4, 'final_payout', 'pending', $5)`,
+        [userId, vaultId, balance, WITHDRAWAL_FEE_FLAT, reference]
+      );
+    } catch (insertError) {
+      if (insertError.code === '23505') {
+        // Another concurrent run already queued this vault's payout — skip without debiting.
+        await client.query('ROLLBACK');
+        return false;
+      }
+      throw insertError;
+    }
+
     await client.query(
       `UPDATE vault_members SET contributed_amount = contributed_amount - $1
        WHERE vault_id = $2 AND user_id = $3`,
       [balance, vaultId, userId]
-    );
-
-    await client.query(
-      `INSERT INTO transactions (user_id, source_vault_id, amount, gateway_fee, tx_type, status, gateway_reference)
-       VALUES ($1, $2, $3, $4, 'final_payout', 'pending', $5)`,
-      [userId, vaultId, balance, WITHDRAWAL_FEE_FLAT, reference]
     );
 
     await client.query('COMMIT');
