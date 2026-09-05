@@ -145,7 +145,7 @@ const getGroupDashboard = async (req, res) => {
     );
 
     const membersResult = await db.query(
-      `SELECT u.id AS user_id, u.full_name, vm.member_role, vm.target_amount, vm.contributed_amount
+      `SELECT u.id AS user_id, u.full_name, u.is_approved, vm.member_role, vm.target_amount, vm.contributed_amount
        FROM vault_members vm
        JOIN users u ON u.id = vm.user_id
        WHERE vm.vault_id = $1 AND vm.status = 'active'
@@ -206,6 +206,40 @@ const updateGroup = async (req, res) => {
 };
 
 /**
+ * Edit the caller's own individual target within a group — same self-service capability
+ * personal vaults already have (PATCH /vaults/personal), just missing here until now. Only an
+ * active member can move their own target; contributed_amount (the actual balance) is never
+ * editable here, same rule as everywhere else target_amount appears.
+ * PATCH /api/v1/vaults/group/:id/target
+ */
+const updateMemberTarget = async (req, res) => {
+  try {
+    const vaultId = req.params.id;
+    const userId = req.user.id;
+    const { target_amount } = req.body;
+
+    if (!isValidAmount(target_amount)) {
+      return res.status(400).json({ success: false, message: `A target_amount between 0 and ${MAX_TRANSACTION_AMOUNT} is required.` });
+    }
+    if (req.membership.status !== 'active') {
+      return res.status(403).json({ success: false, message: 'Only active members can edit their target.' });
+    }
+
+    const result = await db.query(
+      `UPDATE vault_members SET target_amount = $1
+       WHERE vault_id = $2 AND user_id = $3 AND status = 'active'
+       RETURNING id, target_amount, contributed_amount, member_role, status`,
+      [target_amount, vaultId, userId]
+    );
+
+    return res.status(200).json({ success: true, message: 'Target updated.', data: result.rows[0] });
+  } catch (error) {
+    req.log.error({ err: error }, 'Update Member Target Error');
+    return res.status(500).json({ success: false, message: 'Internal server error.' });
+  }
+};
+
+/**
  * Request membership in a group with an individual target
  * POST /api/v1/vaults/group/:id/join
  */
@@ -247,7 +281,7 @@ const joinGroup = async (req, res) => {
 const listPendingMembers = async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT u.id AS user_id, u.full_name, u.phone_number, vm.target_amount, vm.joined_at
+      `SELECT u.id AS user_id, u.full_name, u.phone_number, u.is_approved, vm.target_amount, vm.joined_at
        FROM vault_members vm
        JOIN users u ON u.id = vm.user_id
        WHERE vm.vault_id = $1 AND vm.status = 'pending'
@@ -310,6 +344,7 @@ module.exports = {
   discoverGroups,
   getGroupDashboard,
   updateGroup,
+  updateMemberTarget,
   joinGroup,
   listPendingMembers,
   updateMemberStatus,

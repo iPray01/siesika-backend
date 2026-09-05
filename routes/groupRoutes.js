@@ -7,6 +7,7 @@ const {
   discoverGroups,
   getGroupDashboard,
   updateGroup,
+  updateMemberTarget,
   joinGroup,
   listPendingMembers,
   updateMemberStatus,
@@ -20,6 +21,7 @@ router.get('/', verifyToken, listGroups);
 router.get('/discover', verifyToken, discoverGroups);
 router.get('/:id', verifyToken, loadGroupVault, requireGroupMember, getGroupDashboard);
 router.patch('/:id', verifyToken, loadGroupVault, requireGroupOwner, updateGroup);
+router.patch('/:id/target', verifyToken, loadGroupVault, requireGroupMember, updateMemberTarget);
 router.post('/:id/join', verifyToken, loadGroupVault, joinGroup);
 router.get('/:id/members/pending', verifyToken, loadGroupVault, requireGroupAdmin, listPendingMembers);
 router.patch('/:id/members/:userId/status', verifyToken, loadGroupVault, requireGroupAdmin, updateMemberStatus);

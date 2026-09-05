@@ -82,3 +82,10 @@ describe('toPesewas', () => {
     expect(paystack.toPesewas(19.99)).toBe(1999);
   });
 });
+
+describe('toCedis', () => {
+  test('converts pesewas back to cedis — the inverse of toPesewas', () => {
+    expect(paystack.toCedis(10000)).toBe(100);
+    expect(paystack.toCedis(1999)).toBe(19.99);
+  });
+});

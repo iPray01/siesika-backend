@@ -10,4 +10,12 @@ module.exports = {
   // Belt-and-suspenders: the pg Pool is closed explicitly in each integration file's
   // afterAll, but forceExit guards against a straggler connection keeping Jest alive.
   forceExit: true,
+  // Integration files share one real Postgres-backed rate limiter (middleware/pgRateLimitStore.js)
+  // keyed globally, not per test file. `npm test` runs `jest --runInBand` specifically so files
+  // never register/login concurrently against it — but that flag only applies to that one script.
+  // Any other invocation (an IDE's Jest runner, a bare `npx jest`) defaults to parallel workers,
+  // which trips the shared 15-minute window and cascades into `undefined` auth-response errors
+  // across every integration file. Setting it here makes serial execution the default no matter
+  // how Jest is invoked, instead of relying on every caller to remember `--runInBand`.
+  maxWorkers: 1,
 };

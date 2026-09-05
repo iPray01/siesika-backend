@@ -1,3 +1,114 @@
+=====================================================================
+NEW — 2026-09-05: withdrawal admin-approval, group target editing,
+verified badge, profile edit, discover/join groups
+=====================================================================
+
+Client app (member-facing) — must fix:
+
+1. Personal vault withdrawal is no longer instant. POST /vaults/personal/withdraw/confirm
+   {otp} used to pay out immediately; it now only reserves the balance and files the
+   request for admin review. The response's data.status is "awaiting_admin_approval"
+   (not a payout confirmation) and data.net_payout is what will eventually pay out, not
+   what already did. Update the withdrawal screen's success state to say something like
+   "Withdrawal submitted — awaiting admin approval" instead of "Withdrawal complete", and
+   show the current state by polling GET /transactions (or refetching after a delay) —
+   the matching transaction's status moves from "awaiting_admin_approval" -> "pending"
+   (approved, payout in flight) -> "success"/"failed". There is no push notification for
+   this yet; a pull-to-refresh or periodic refetch on the transaction history screen is
+   the only way the user currently sees the status change land.
+   Everything before this step is unchanged: POST /vaults/personal/withdraw still just
+   sends the OTP, nothing moves yet at that point either.
+
+2. Group target is now editable, same as the personal vault already was. NEW: PATCH
+   /vaults/group/:id/target {target_amount} — self-service, any ACTIVE member can edit
+   their own target within a group they belong to (pending/rejected/locked members get
+   403). Add the same edit-target UI the personal vault detail screen already has to the
+   group detail screen, scoped to "my own membership row" — this does not touch the
+   group's title/maturity_date (still owner-only via PATCH /vaults/group/:id) or any
+   other member's target.
+
+3. "Approved" tag -> "Verified" badge. The backend field is unchanged (users.is_approved,
+   returned as is_approved on GET /users/me and PUT /users/me) — this is a display-only
+   rename. Wherever the profile page currently renders an "Approved"/"Pending approval"
+   text tag, replace it with a "Verified" badge (e.g. a checkmark icon) shown next to the
+   user's name, using the same is_approved boolean as before (true = verified badge shown,
+   false = no badge — don't show an "unverified" badge, just omit it).
+   This same is_approved field is NOW ALSO returned wherever a group member's name is
+   returned, so the badge can be shown consistently everywhere a name appears:
+     - GET /vaults/group/:id -> data.active_members[].is_approved
+     - GET /vaults/group/:id/members/pending -> data[].is_approved
+   Show the verified badge next to full_name in both the group members list and the
+   pending-members (admin) list, exactly like on the profile page.
+
+4. Profile page: add a details view with an edit button. This is NOT a new endpoint —
+   GET /users/me already returns the full profile (full_name, username, email,
+   phone_number, momo_network, is_approved, phone_verified, email_verified, etc.) and
+   PUT /users/me already supports editing it (full_name/username/momo_network apply
+   instantly; phone_number/email changes go through the OTP-confirm flow documented
+   further down this file). If the profile screen doesn't yet have an "Edit" button that
+   opens a form calling PUT /users/me, that's the only gap — the backend has supported
+   this since before today.
+
+5. Discover groups + "Request to join" — this already exists, in case it hasn't been
+   wired up yet: GET /vaults/group/discover?search=<title> (Bearer token) returns
+   [{id, title, maturity_date, active_member_count}] for joinable groups (excludes ones
+   the caller already has any membership row in, max 20 results). Build a "Discover" tab/
+   page with a search box hitting this, and a "Request to join" button per result that
+   calls POST /vaults/group/:id/join {target_amount} using the id from the search result
+   (never let the user type an id/name directly into the join call). The request starts
+   "pending" until a group admin approves it via the existing pending-members flow.
+
+Admin app — must fix:
+
+6. New withdrawal-approval queue — this is the other half of item 1 above, and is the
+   actual point of the change: nothing pays out until an admin acts here.
+     GET    /admin/withdrawals/pending          — list withdrawals awaiting review
+                                                    (paginated: limit/offset)
+     PATCH  /admin/withdrawals/:id/approve       — approve; body: none
+     PATCH  /admin/withdrawals/:id/reject        — reject; body: {reason?: string}
+   Build an admin screen listing pending withdrawals (full_name, phone_number, amount,
+   gateway_fee, created_at) with Approve/Reject buttons.
+   Approve behavior to design the UI around: the response is always HTTP 200 on a normal
+   approve attempt (even when it can't pay out), with a `data.approved` boolean:
+     - approved: true  -> paid out instantly, show success.
+     - approved: false -> Paystack's balance couldn't cover it right now. The request is
+       untouched (still "awaiting_admin_approval") and can simply be approved again later
+       — show a message like "Insufficient gateway balance — admins have been alerted to
+       top up. Try approving again once funded." Every super_admin gets an SMS/email alert
+       automatically in this case (see backend change 2 below) — the UI doesn't need to
+       trigger that itself, just reflect that approval didn't complete yet.
+   A 400 means the withdrawal was already approved/rejected (e.g. by another admin, or a
+   double-click) — treat it as "already handled", refresh the list.
+   Reject always refunds the member's vault and is final for that request.
+
+7. GET /admin/transactions and its `status` query param now also accepts
+   "awaiting_admin_approval" as a filterable value (alongside pending/success/failed), if
+   the admin transaction-history screen exposes a status filter dropdown.
+
+Backend changes worth knowing about (no frontend action needed, context only):
+
+- A new transaction status, "awaiting_admin_approval", was added for tx_type =
+  momo_withdrawal. It sits between the OTP-confirm step and the existing "pending"
+  (in-flight at the gateway) / "success" / "failed" states.
+- When an admin approves and Paystack's floating balance can't cover the payout (checked
+  live via Paystack's /balance endpoint at approval time), every super_admin account gets
+  an SMS + email alert naming the amount needed and the amount available, so a liquidity
+  shortfall doesn't sit invisible until someone happens to check.
+
+8. (2026-09-05) Group vault maturity payouts stay fully automatic — no admin-approval
+   step, unlike personal withdrawals above; a group's own withdrawal IS the maturity
+   payout, there's no separate manual group-withdrawal action. What changed: the daily
+   payout cron now checks the live Paystack balance BEFORE dispersing a batch, and if it's
+   short, every super_admin gets an SMS/email alert naming the exact amount needed to
+   cover it — same alert mechanism as item 6 above. No new/changed endpoint for either
+   app; this is a backend-only safety net worth knowing about if you're building an admin
+   "system health" or liquidity dashboard — there isn't a dedicated endpoint for "current
+   Paystack balance" today, only the alert when it's insufficient.
+
+=====================================================================
+Everything below this line is the original, earlier list — still accurate, kept as-is.
+=====================================================================
+
 the consolidated frontend fix list, everything from today:
 
 Client app — must fix:
